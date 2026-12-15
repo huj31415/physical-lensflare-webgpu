@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Lens flare ghost lab</title>
+  <meta name="claude:search"
+    content="WebGPU demo of lens flare ghosts from a directional light such as the sun. Compares a ray-traced reference through a 14-surface double-Gauss lens with fitted polynomial optics. Move the camera, change polynomial degree, iris and sample count, and benchmark both methods. Looks like a graphics research test bench.">
+  <style>
+    :root {
+      --bg: #eceae4;
+      --fg: #1c1c1a;
+      --panel: rgba(250, 249, 245, .92);
+      --line: #bdbab0;
+      --acc: #0b57d0;
+      box-sizing: border-box;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px)
+    }
+
+    @media (prefers-color-scheme:dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0c0d10;
+        --fg: #e6e6e2;
+        --panel: rgba(22, 24, 28, .92);
+        --line: #3b3e45;
+        --acc: #7fb0ff;
+        color-scheme: dark
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0c0d10;
+      --fg: #e6e6e2;
+      --panel: rgba(22, 24, 28, .92);
+      --line: #3b3e45;
+      --acc: #7fb0ff;
+      color-scheme: dark
+    }
+
+    html {
+      scroll-padding-top: env(safe-area-inset-top, 0px);
+      height: 100%
+    }
+
+    body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.4 system-ui, sans-serif;
+      overflow: hidden
+    }
+
+    canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      touch-action: none
+    }
+
+    #ui {
+      position: fixed;
+      top: calc(env(safe-area-inset-top, 0px) + 8px);
+      left: 8px;
+      width: 264px;
+      max-height: calc(100% - 16px);
+      overflow-y: auto;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 10px 12px
+    }
+
+    #ui label {
+      display: block;
+      margin: 6px 0 0
+    }
+
+    #ui label span {
+      display: flex;
+      justify-content: space-between
+    }
+
+    #ui input[type=range],
+    #ui select,
+    #ui button {
+      width: 100%;
+      box-sizing: border-box;
+      accent-color: var(--acc)
+    }
+
+    #ui select,
+    #ui button {
+      background: transparent;
+      color: var(--fg);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 4px
+    }
+
+    #ui button {
+      margin-top: 8px;
+      cursor: pointer
+    }
+
+    .row {
+      display: flex;
+      gap: 10px;
+      margin-top: 6px
+    }
+
+    .row label {
+      margin: 0;
+      flex: 1
+    }
+
+    #info {
+      margin-top: 8px;
+      font-variant-numeric: tabular-nums;
+      white-space: pre-line
+    }
+
+    small {
+      opacity: .75
+    }
+
+    .hidden {
+      display: none
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="c"></canvas>
+  <div id="ui">
+    <b id="title">Lens flare ghost lab</b><br>
+    <div id="settings">
+      <small>Drag to look, WASD to move. The sun is a directional source; ghosts are
+        scattered from the entrance pupil.</small>
+      <label>Method<select id="method">
+          <option value="1">Polynomial (zoned, fitted)</option>
+          <option value="0">Ray traced (ground truth)</option>
+          <option value="2">Hullin 2011 (sparse ray grid mesh)</option>
+        </select></label>
+      <label>Lens<select id="lensSel"></select></label>
+      <label>View<select id="view">
+          <option value="0">Selected method</option>
+          <option value="1">Ground truth</option>
+          <option value="2">Difference (red: method brighter)</option>
+        </select></label>
+      <label>Raster<select id="raster">
+          <option value="0">Off</option>
+          <option value="1">On</option>
+        </select></label>
+      <div id="sl"></div>
+      <label>Iris blades<select id="blades">
+          <option value="0">Circle</option>
+          <option value="5">5</option>
+          <option value="6">6</option>
+          <option value="8">8</option>
+          <option value="10" selected>10</option>
+        </select></label>
+      <div class="row">
+        <label><input type="checkbox" id="dn" checked> Denoise</label>
+        <label><input type="checkbox" id="fx"> Fixed seed</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="acc" checked> Accumulate</label>
+        <label><input type="checkbox" id="coat" checked> Coating</label>
+      </div>
+      <button id="bench">Benchmark both methods</button>
+      <div id="info">Starting…</div>
+      <br>
+    </div>
+  </div>
+  <script src="pbrtDat.js"></script>
+  <script src="optics.js"></script>
+  <script src="shaders.js"></script>
+  <script src="main.js"></script>
+</body>
+
+</html>

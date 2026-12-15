@@ -1,0 +1,501 @@
+// ===========================================================================
+// main.js — UI, camera, WebGPU setup, lens loading, per-frame scatter + display.
+// Optics/fitting lives in optics.js, WGSL in shaders.js.
+// ===========================================================================
+const $ = id => document.getElementById(id);
+const getVal = id => +$(id).value;
+
+const DEFAULT_LENS = 0;
+const MAX_JITTER_PASSES = 16;
+const PARAM_BYTES = 112;          // 7 x vec4f
+const PARAM_STRIDE = 256;         // dynamic-offset alignment: one param block per Hullin pass
+const ACC_MAX_FRAMES = 1023;      // history window (running average, then exponential)
+const SUN_ANGULAR_RADIUS = 0.0047; // rad
+const DENOISE_RADIUS = 2;
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+// [id, label, min, max, step, default]  (iris / iso ranges are set per lens)
+const SLIDERS = [
+  ['deg', 'Polynomial degree (1 = linear)', 1, 5, 1, 3],
+  ['spp', 'log2 samples per ghost and channel', 10, 20, 1, 15],
+  ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
+  ['sun', 'Sun size ×', 0, 8, 0.1, 1],
+  ['expo', 'Exposure (log10)', 3, 8, 0.1, 5],
+  ['iso', 'Isolate ghost (−1 = all)', -1, 100, 1, -1],
+  ['grid', 'Hullin 2011 grid cells per side', 8, 64, 4, 32],
+  ['hjit', 'Hullin sun-jitter passes per frame', 1, MAX_JITTER_PASSES, 1, 4],
+  ['az', 'Sun azimuth', -0.6, 0.6, 0.01, 0.1],
+  ['el', 'Sun elevation', -0.15, 0.6, 0.01, 0.12],
+];
+
+$('sl').innerHTML = SLIDERS.map(([id, label, min, max, step, val]) =>
+  `<label><span>${label}<b id="v_${id}">${val}</b></span>` +
+  `<input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"></label>`
+).join('');
+
+function updateLabel(id) {
+  const v = getVal(id);
+  $('v_' + id).textContent = id === 'spp' ? ((2 ** v) >> 10) + 'k' : String(+v.toFixed(2));
+}
+for (const [id] of SLIDERS) {
+  $(id).oninput = () => updateLabel(id);
+  updateLabel(id);
+}
+
+$('title').onclick = () => $('settings').classList.toggle('hidden');
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+let yaw = 0, pitch = 0.05;
+const camPos = [0, 1.7, 0];
+const keys = {};
+const canvas = $('c');
+let dragging = false;
+let cam;
+
+canvas.onpointerdown = e => { dragging = true; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointerup = () => { dragging = false; };
+canvas.onpointermove = e => {
+  if (!dragging) return;
+  yaw += e.movementX * 0.0015;
+  pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY * 0.0015));
+};
+addEventListener('keydown', e => { keys[e.key.toLowerCase()] = 1; });
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = 0; });
+
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const smoothstep = (a, b, x) => {
+  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+
+function updateCamera() {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const forward = [sy * cp, sp, cy * cp];
+  const right = [cy, 0, -sy];
+  const up = cross(forward, right);
+
+  const az = getVal('az'), el = getVal('el');
+  const sun = [Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)];
+
+  const speed = 0.08;
+  if (keys.w) { camPos[0] += sy * speed; camPos[2] += cy * speed; }
+  if (keys.s) { camPos[0] -= sy * speed; camPos[2] -= cy * speed; }
+  if (keys.d) { camPos[0] += cy * speed; camPos[2] -= sy * speed; }
+  if (keys.a) { camPos[0] -= cy * speed; camPos[2] += sy * speed; }
+
+  cam = {
+    forward, right, up, sun,
+    lightDir: [-dot(sun, right), -dot(sun, up), dot(sun, forward)],   // light in lens space
+    sunRad: Math.max(SUN_ANGULAR_RADIUS * getVal('sun'), 0.003),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GPU state
+// ---------------------------------------------------------------------------
+let device, ctx, canvasFormat;
+let computeBGL, hwBGL;
+let csPipeline, gvPipeline, rsPipeline, resolvePipeline, hwPipeline, renderPipeline;
+let paramBuffers = [], renderUniform;
+let width = 0, height = 0, pixelScale = 1;
+let accBuffers = [], histBuffers = [], dummyTarget, dummyView;
+let lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer;
+let computeBindGroups = [], hwBindGroups = [], renderBindGroup;
+
+let M = null;                 // current lens model (optics.js)
+let lensIndex = DEFAULT_LENS;
+let isBusy = true;            // true while loading a lens or benchmarking
+let frameCount = 0, lastFpsTime = performance.now();
+let accFrames = 0, accSeed = 0, lastSignature = '';
+
+function createBufferWithData(arr, usage) {
+  const buf = device.createBuffer({ size: Math.max(16, arr.byteLength), usage: usage | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(buf, 0, arr);
+  return buf;
+}
+
+async function checkShader(module, name) {
+  const info = await module.getCompilationInfo();
+  const errors = info.messages.filter(m => m.type === 'error');
+  if (errors.length) {
+    throw new Error(`${name} shader: ` + errors.slice(0, 3).map(m => `line ${m.lineNum}: ${m.message}`).join(' | '));
+  }
+}
+
+function rebuildBindGroups() {
+  if (!M || !width) return;
+  const bind = (layout, entries) => device.createBindGroup({
+    layout,
+    entries: entries.map((resource, binding) => ({ binding, resource })),
+  });
+  const param = i => ({ buffer: paramBuffers[i], size: PARAM_BYTES });
+  const buf = buffer => ({ buffer });
+
+  computeBindGroups = [0, 1].map(i => bind(computeBGL, [
+    param(i), buf(lensBuffer), buf(stepBuffer), buf(zoneBuffer), buf(coefBuffer),
+    buf(accBuffers[i]), buf(vertBuffer), buf(histBuffers[i]), buf(ghostListBuffer),
+  ]));
+  if (hwPipeline) {
+    hwBindGroups = [0, 1].map(i => bind(hwBGL, [param(i), buf(vertBuffer), buf(accBuffers[i])]));
+  }
+  renderBindGroup = bind(renderPipeline.getBindGroupLayout(0), [buf(renderUniform), buf(histBuffers[0]), buf(histBuffers[1])]);
+}
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  width = Math.min(Math.round(innerWidth * dpr), 1280);
+  height = Math.max(2, Math.round(width * innerHeight / innerWidth));
+  canvas.width = width;
+  canvas.height = height;
+  pixelScale = width / SENSOR_WIDTH;
+
+  [...accBuffers, ...histBuffers].forEach(b => b.destroy());
+  accBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }));
+  histBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 16, usage: GPUBufferUsage.STORAGE }));
+
+  if (dummyTarget) dummyTarget.destroy();
+  dummyTarget = device.createTexture({ size: [width, height], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  dummyView = dummyTarget.createView();
+
+  accFrames = 0;
+  rebuildBindGroups();
+}
+
+// ---------------------------------------------------------------------------
+// Lens loading: parse -> fit (CPU) -> upload
+// ---------------------------------------------------------------------------
+function uploadModel(model) {
+  [lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer].forEach(b => b && b.destroy());
+
+  const lensData = new Float32Array(model.NUM_SURFACES * 8);
+  model.LENS.forEach((s, k) => {
+    lensData.set([
+      model.Z_POS[k], s[0], s[3], k === model.IRIS_IDX ? 1 : 0,
+      model.IOR[0][k], model.IOR[1][k], model.IOR[2][k], model.coatLambda0[k],
+    ], k * 8);
+  });
+  const stepData = new Uint32Array(model.NUM_GHOSTS * STEP_STRIDE);
+  model.GHOST_STEPS.forEach((seq, g) => {
+    stepData[g * STEP_STRIDE] = seq.length;
+    stepData.set(seq, g * STEP_STRIDE + 1);
+  });
+
+  const STORAGE = GPUBufferUsage.STORAGE;
+  lensBuffer = createBufferWithData(lensData, STORAGE);
+  stepBuffer = createBufferWithData(stepData, STORAGE);
+  zoneBuffer = createBufferWithData(model.zones, STORAGE);
+  coefBuffer = createBufferWithData(model.coefs, STORAGE);
+  ghostListBuffer = device.createBuffer({ size: Math.max(16, model.NUM_GHOSTS * 4), usage: STORAGE | GPUBufferUsage.COPY_DST });
+  vertBuffer = device.createBuffer({ size: Math.max(1, model.NUM_GHOSTS) * 3 * 65 * 65 * 32, usage: STORAGE });
+}
+
+function configureSlidersForLens(model) {
+  const irisMax = model.LENS[model.IRIS_IDX][3];
+  const set = (id, min, max, step, value) => {
+    const el = $(id);
+    el.min = min; el.max = max; el.step = step; el.value = value;
+    updateLabel(id);
+  };
+  set('iris', +(irisMax * 0.1).toFixed(3), irisMax, +(irisMax / 200).toFixed(3), +(irisMax * 0.7).toFixed(3));
+  set('iso', -1, model.NUM_GHOSTS - 1, 1, -1);
+}
+
+async function loadLens(index) {
+  isBusy = true;
+  const select = $('lensSel');
+  select.disabled = $('coat').disabled = true;
+  try {
+    const model = buildLensModel(pbrtDatStrings[index], index);
+    model.coatMode = $('coat').checked ? 1 : 0;
+    await fitGhostPolynomials(model, (g, n) => {
+      $('info').textContent = `Fitting ${lensLabel(pbrtDatStrings[index], index)}\nghost ${g}/${n}`;
+    });
+    uploadModel(model);
+    M = model;
+    lensIndex = index;
+    select.value = index;
+    configureSlidersForLens(model);
+    accFrames = 0;
+    rebuildBindGroups();
+  } catch (e) {
+    $('info').textContent = 'Lens load failed: ' + e.message;
+    console.error(e);
+    select.value = lensIndex;
+    isBusy = !M;
+    select.disabled = $('coat').disabled = false;
+    return;
+  }
+  select.disabled = $('coat').disabled = false;
+  isBusy = false;
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame scatter
+// ---------------------------------------------------------------------------
+// Chooses which ghosts to simulate and uploads their indices.
+function prepareFrame() {
+  updateCamera();
+  const sensorRadius = Math.hypot(width, height) / (2 * pixelScale);
+  const list = activeGhosts(M, cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'), sensorRadius, getVal('iso'));
+  if (list.length) device.queue.writeBuffer(ghostListBuffer, 0, list);
+  return { count: list.length, fade: smoothstep(-0.03, 0.03, cam.sun[1]), seed: 0, accFrames: 0 };
+}
+
+function packParams(method, jitterIdx, passes, frame) {
+  return new Float32Array([
+    ...cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'),
+    method === 0 ? 0 : 1, method === 2 ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
+    getVal('iris'), getVal('blades'), width, height,
+    pixelScale, frame.seed, frame.count, 0,
+    D_THETA, NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
+    M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
+    frame.accFrames, M.maskBase, 0, 0,
+  ]);
+}
+
+// method: 0 exact ray trace, 1 polynomial, 2 Hullin grid; useHw selects the raster path for Hullin.
+function encodeScatter(encoder, bufIdx, method, useHw, frame) {
+  encoder.clearBuffer(accBuffers[bufIdx]);
+
+  const jitter = method === 2 && SUN_ANGULAR_RADIUS * getVal('sun') > 0;
+  const passes = jitter ? Math.min(getVal('hjit'), MAX_JITTER_PASSES) : 1;
+  const slots = method === 2 ? passes : 1;
+  for (let k = 0; k < slots; k++) {
+    device.queue.writeBuffer(paramBuffers[bufIdx], k * PARAM_STRIDE, packParams(method, frame.seed * passes + k, passes, frame));
+  }
+
+  const dispatch = (pipeline, threads, slot) => {
+    const groups = Math.ceil(threads / 64);
+    const gx = Math.min(groups, 65535);
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, computeBindGroups[bufIdx], [slot * PARAM_STRIDE]);
+    pass.dispatchWorkgroups(gx, Math.ceil(groups / gx));
+    pass.end();
+  };
+
+  const n = frame.count;
+  if (n > 0) {
+    if (method === 2) {
+      const grid = getVal('grid');
+      for (let k = 0; k < passes; k++) {
+        dispatch(gvPipeline, n * 3 * (grid + 1) ** 2, k);
+        if (useHw && hwPipeline) {
+          const pass = encoder.beginRenderPass({
+            colorAttachments: [{ view: dummyView, loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+          });
+          pass.setPipeline(hwPipeline);
+          pass.setBindGroup(0, hwBindGroups[bufIdx], [k * PARAM_STRIDE]);
+          pass.draw(n * 3 * grid * grid * 2 * 3);
+          pass.end();
+        } else {
+          dispatch(rsPipeline, n * 3 * grid * grid * 2, k);
+        }
+      }
+    } else {
+      dispatch(csPipeline, (2 ** getVal('spp')) * n * 3, 0);
+    }
+  }
+  dispatch(resolvePipeline, width * height, 0);   // fold into the (optionally accumulated) history
+}
+
+// Everything that changes the flare image (display-only settings are excluded).
+function stateSignature() {
+  const ids = ['method', 'view', 'raster', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit'];
+  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').checked]);
+}
+
+function renderFrame() {
+  requestAnimationFrame(renderFrame);
+  if (isBusy || !M) return;
+
+  frameCount++;
+  const frame = prepareFrame();
+
+  // Temporal accumulation (any method): restart whenever the image-defining state changes
+  const accumulate = $('acc').checked;
+  const signature = stateSignature();
+  if (!accumulate || signature !== lastSignature) { accFrames = 0; accSeed = 0; }
+  lastSignature = signature;
+  frame.accFrames = accFrames;
+  frame.seed = accumulate ? accSeed++ : ($('fx').checked ? 0 : frameCount);
+
+  const method = getVal('method');
+  const viewMode = method === 0 ? 0 : getVal('view');
+  const encoder = device.createCommandEncoder();
+
+  encodeScatter(encoder, 0, method, getVal('raster') === 1, frame);
+  if (viewMode > 0) encodeScatter(encoder, 1, 0, false, frame);   // reference ray trace
+
+  if (accumulate) accFrames = Math.min(accFrames + 1, ACC_MAX_FRAMES);
+
+  const u = new Float32Array(32);
+  u.set(cam.right, 0);
+  u.set(cam.up, 4);
+  u.set(cam.forward, 8);
+  u.set(cam.sun, 12);
+  u[15] = Math.cos(cam.sunRad);
+  u.set([width, height, pixelScale, M.FOCAL_LENGTH, 10 ** getVal('expo'), viewMode, $('dn').checked ? DENOISE_RADIUS : 0, 0], 16);
+  u.set(camPos, 24);
+  device.queue.writeBuffer(renderUniform, 0, u);
+
+  const renderPass = encoder.beginRenderPass({
+    colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+  });
+  renderPass.setPipeline(renderPipeline);
+  renderPass.setBindGroup(0, renderBindGroup);
+  renderPass.draw(3);
+  renderPass.end();
+  device.queue.submit([encoder.finish()]);
+
+  if (frameCount % 20 === 0) {
+    const now = performance.now();
+    const sunAngleDeg = Math.acos(Math.max(-1, Math.min(1, cam.lightDir[2]))) * 180 / Math.PI;
+    const fps = (20000 / (now - lastFpsTime)).toFixed(0);
+    $('info').textContent =
+      `Sun angle off axis ${sunAngleDeg.toFixed(1)}°\n` +
+      `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS}\n` +
+      `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
+      (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
+    lastFpsTime = now;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark
+// ---------------------------------------------------------------------------
+$('bench').onclick = async () => {
+  if (isBusy || !M) return;
+  isBusy = true;
+  const frame = prepareFrame();
+  const runs = [
+    [`Ray traced`, 0, false],
+    [`Polynomial deg ${getVal('deg')}`, 1, false],
+    [`Hullin grid ${getVal('grid')}, compute raster`, 2, false],
+    ...(hwPipeline ? [[`Hullin grid ${getVal('grid')}, hardware raster`, 2, true]] : []),
+  ];
+
+  const lines = [];
+  for (const [label, method, useHw] of runs) {
+    let t0;
+    for (let i = 0; i < 23; i++) {
+      if (i === 3) t0 = performance.now();   // 3 warm-up runs
+      const enc = device.createCommandEncoder();
+      encodeScatter(enc, 0, method, useHw, frame);
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+    }
+    lines.push(`${label} ${((performance.now() - t0) / 20).toFixed(2)} ms`);
+  }
+  $('info').dataset.b = `\nBenchmark (scatter + resolve, ${frame.count} ghosts, incl. submit latency):\n` + lines.join('\n');
+  isBusy = false;
+};
+
+// ---------------------------------------------------------------------------
+// Lens / coating selectors
+// ---------------------------------------------------------------------------
+$('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${lensLabel(t, i)}</option>`).join('');
+$('lensSel').value = DEFAULT_LENS;
+$('lensSel').onchange = () => loadLens(getVal('lensSel'));
+$('coat').onchange = () => loadLens(lensIndex);   // coating is baked into the polynomial fit
+
+// ---------------------------------------------------------------------------
+// WebGPU initialization
+// ---------------------------------------------------------------------------
+(async () => {
+  if (!navigator.gpu) {
+    $('info').textContent = 'WebGPU is not available in this browser. Try a recent Chrome, Edge or Safari.';
+    return;
+  }
+
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    device = await adapter.requestDevice({
+      requiredLimits: {
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxBufferSize: adapter.limits.maxBufferSize,
+      },
+    });
+    ctx = canvas.getContext('webgpu');
+    canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format: canvasFormat, alphaMode: 'opaque' });
+
+    device.lost.then(info => { $('info').textContent = 'GPU device lost: ' + info.message; });
+    device.addEventListener('uncapturederror', e => { $('info').textContent = 'GPU error: ' + e.error.message; });
+
+    paramBuffers = [0, 1].map(() => device.createBuffer({
+      size: PARAM_STRIDE * MAX_JITTER_PASSES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    }));
+    renderUniform = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+    // Compute pipelines (cs, gv, rs, resolve share one bind group layout)
+    const computeModule = device.createShaderModule({ code: CS_SOURCE });
+    await checkShader(computeModule, 'compute');
+    const STAGE = GPUShaderStage.COMPUTE;
+    const ro = { type: 'read-only-storage' }, rw = { type: 'storage' };
+    computeBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        { binding: 1, visibility: STAGE, buffer: ro },   // lens
+        { binding: 2, visibility: STAGE, buffer: ro },   // steps
+        { binding: 3, visibility: STAGE, buffer: ro },   // zones
+        { binding: 4, visibility: STAGE, buffer: ro },   // coefs + masks
+        { binding: 5, visibility: STAGE, buffer: rw },   // acc
+        { binding: 6, visibility: STAGE, buffer: rw },   // verts
+        { binding: 7, visibility: STAGE, buffer: rw },   // hist
+        { binding: 8, visibility: STAGE, buffer: ro },   // ghostList
+      ],
+    });
+    const computeLayout = device.createPipelineLayout({ bindGroupLayouts: [computeBGL] });
+    [csPipeline, gvPipeline, rsPipeline, resolvePipeline] = ['cs', 'gv', 'rs', 'resolve'].map(entryPoint =>
+      device.createComputePipeline({ layout: computeLayout, compute: { module: computeModule, entryPoint } }));
+
+    // Hardware rasterizer for the Hullin grid (optional: disabled if the device rejects it)
+    try {
+      const hwModule = device.createShaderModule({ code: HW_SOURCE });
+      await checkShader(hwModule, 'hardware raster');
+      hwBGL = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true } },
+          { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: ro },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: rw },
+        ],
+      });
+      hwPipeline = await device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [hwBGL] }),
+        vertex: { module: hwModule, entryPoint: 'hwVs' },
+        fragment: { module: hwModule, entryPoint: 'hwFs', targets: [{ format: 'r8unorm', writeMask: 0 }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      });
+    } catch (e) {
+      console.warn('Hardware raster unavailable:', e);
+      hwPipeline = null;
+      $('raster').value = 0;
+      $('raster').querySelector('option[value="1"]').disabled = true;
+    }
+
+    // Display pipeline
+    const renderModule = device.createShaderModule({ code: FS_SOURCE });
+    await checkShader(renderModule, 'display');
+    renderPipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: renderModule, entryPoint: 'vs' },
+      fragment: { module: renderModule, entryPoint: 'fs', targets: [{ format: canvasFormat }] },
+    });
+
+    resize();
+    addEventListener('resize', resize);
+    await loadLens(DEFAULT_LENS);
+    requestAnimationFrame(renderFrame);
+  } catch (e) {
+    $('info').textContent = 'Setup failed: ' + e.message;
+    console.error(e);
+  }
+})();
