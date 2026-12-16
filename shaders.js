@@ -17,8 +17,18 @@ const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 //   d: x = sensor->pixel scale K, y = random seed, z = active ghost count
 //   e: x = zone angle step, y = zone count, z = sensor z, w = energy multiplier
 //   f: x = surface count, y = jitter sample index, z = jitter passes, w = coating mode
-//   g: x = frames already in the history (resolve), y = offset of the rho masks in `coefs`
+//   g: x = frames already in the history (resolve), y = offset of the rho masks in `coefs`,
+//      z = Hullin sun-disk mode (0 = jitter the light per pass, 1 = single pass with offset rays),
+//      w = sun-disk samples per triangle / pixel (single-pass mode)
+//
+// Hullin grid vertices (`verts`), VERT_VEC4 vec4f each:
+//   0: sensor xy, aperture xy            1: rho, tau, valid, pupil area per triangle
+//   2: d(sensor xy)/d(sun u), d(sensor xy)/d(sun v)       (single-pass mode only)
+//   3: d(aperture xy)/d(sun u), d(aperture xy)/d(sun v)   (single-pass mode only)
+//   4: d(rho)/d(sun u), d(rho)/d(sun v), 0, 0              (single-pass mode only)
+// where (u, v) are the coordinates of a point on the sun disk in units of the sun radius.
 // ---------------------------------------------------------------------------
+const VERT_VEC4 = 5;
 const WGSL_COMMON = `
 struct Params {
   a: vec4f,
@@ -51,14 +61,25 @@ fn r2Sequence(idx: u32) -> vec2f {
   return vec2f(f32(idx * 3242174889u), f32(idx * 2447445414u)) * (1.0 / 4294967296.0);
 }
 
+// First tangent of the frame used to jitter a unit direction inside a cone; the second is cross(L, T1)
+fn diskFrameT1(L: vec3f) -> vec3f {
+  let upRef = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(L.y) > 0.9);
+  return normalize(cross(L, upRef));
+}
+
+// Uniform point on the unit disk from (u,v) in [0,1)
+fn unitDisk(u: f32, v: f32) -> vec2f {
+  let r = sqrt(u);
+  let a = 6.2831853 * v;
+  return vec2f(r * cos(a), r * sin(a));
+}
+
 // Jitter a unit direction inside a cone of angular radius \`radius\` (u,v in [0,1))
 fn diskJitter(L: vec3f, u: f32, v: f32, radius: f32) -> vec3f {
-  let upRef = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(L.y) > 0.9);
-  let T1 = normalize(cross(L, upRef));
+  let T1 = diskFrameT1(L);
   let T2 = cross(L, T1);
-  let r = sqrt(u) * radius;
-  let a = 6.2831853 * v;
-  return normalize(L + T1 * (r * cos(a)) + T2 * (r * sin(a)));
+  let d = unitDisk(u, v) * radius;
+  return normalize(L + T1 * d.x + T2 * d.y);
 }
 
 // Polygonal (or circular) iris test
@@ -98,6 +119,7 @@ const COAT_MIN_INDEX = ${wgslFloat(COAT_MIN_INDEX)};
 const STEP_STRIDE = ${STEP_STRIDE}u;
 const FIT_STRIDE = ${FIT_STRIDE}u;
 const MASK_N = ${MASK_N}u;
+const VERT_VEC4 = ${VERT_VEC4}u;
 
 @group(0) @binding(1) var<storage, read> lens: array<vec4f>;       // 2 vec4f per surface: [z, radius, aperture, isIris], [nR, nG, nB, coatLambda0]
 @group(0) @binding(2) var<storage, read> steps: array<u32>;        // STEP_STRIDE u32 per ghost: [count, packed steps...]
@@ -323,6 +345,9 @@ fn lookupZones(ghostIdx: u32, L: vec3f) -> ZoneInfo {
 }
 
 // ---- Polynomial evaluation ----------------------------------------------------
+// Polynomials and masks are parametrised by the normalised box coordinate q in [-1,1]^2 of
+// the zone they were fitted in. Between two zones the pupil box is interpolated and BOTH
+// zones are evaluated at the same q, so no polynomial is ever extrapolated.
 fn cheb(x: f32) -> array<f32, 6> {
   var t: array<f32, 6>;
   t[0] = 1.0;
@@ -333,20 +358,10 @@ fn cheb(x: f32) -> array<f32, 6> {
   return t;
 }
 
-// Outputs: [sensor x, sensor y, aperture x, aperture y, tau]
-fn evalZone(zoneIdx: u32, channel: u32, p: vec2f, deg: u32) -> array<f32, 5> {
-  let bb = zones[zoneIdx * 2u];
-  let q = clamp(
-    vec2f(
-      (2.0 * p.x - (bb.x + bb.y)) / (bb.y - bb.x),
-      (2.0 * p.y - (bb.z + bb.w)) / (bb.w - bb.z)
-    ),
-    vec2f(-1.1),
-    vec2f(1.1)
-  );
-
-  let tu = cheb(q.x);
-  let tv = cheb(q.y);
+// Outputs: [sensor x, sensor y, aperture x, aperture y, tau]  (tau is stored as log(tau))
+fn evalZone(zoneIdx: u32, channel: u32, q: vec2f, deg: u32) -> array<f32, 5> {
+  let tu = cheb(clamp(q.x, -1.0, 1.0));
+  let tv = cheb(clamp(q.y, -1.0, 1.0));
   let dg = clamp(deg, 1u, 5u);
   let base = ((zoneIdx * 3u + channel) * 5u + (dg - 1u)) * FIT_STRIDE;
 
@@ -361,17 +376,13 @@ fn evalZone(zoneIdx: u32, channel: u32, p: vec2f, deg: u32) -> array<f32, 5> {
       coefIdx++;
     }
   }
-  out[4] = clamp(out[4], 0.0, coefs[base + 105u]);
+  out[4] = exp(min(out[4], coefs[base + 105u]));
   return out;
 }
 
-// Bilinear lookup of the baked rho grid (ghost outline)
-fn evalMask(zoneIdx: u32, bb: vec4f, p: vec2f) -> f32 {
-  let uv = clamp(
-    vec2f((p.x - bb.x) / (bb.y - bb.x), (p.y - bb.z) / (bb.w - bb.z)),
-    vec2f(0.0),
-    vec2f(1.0)
-  ) * f32(MASK_N - 1u);
+// Bilinear lookup of the baked outline grid: max(rho, |sensor| / ROI), <= 1 inside the ghost
+fn evalMask(zoneIdx: u32, q: vec2f) -> f32 {
+  let uv = clamp(q * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(1.0)) * f32(MASK_N - 1u);
   let i0 = min(u32(floor(uv.x)), MASK_N - 2u);
   let j0 = min(u32(floor(uv.y)), MASK_N - 2u);
   let fr = uv - vec2f(f32(i0), f32(j0));
@@ -384,8 +395,13 @@ fn evalMask(zoneIdx: u32, bb: vec4f, p: vec2f) -> f32 {
 }
 
 // ---- Entry: Hullin 2011 grid vertices ---------------------------------------
-// One thread per (ghost slot, channel, grid vertex). The light direction is jittered
-// per pass (P.f.y = sample index) so a finite sun disk can be integrated.
+// One thread per (ghost slot, channel, grid vertex). Two ways of integrating a finite sun:
+//  * mode 0: the light direction is jittered per pass (P.f.y = sample index), one full
+//    trace + raster per pass;
+//  * mode 1 (single pass): the vertex is traced for the centre of the sun and for two
+//    directions one sun radius away along orthogonal tangents. The differences are the
+//    derivatives of every output with respect to the point on the sun disk; the rasterizer
+//    then offsets the output rays by them.
 @compute @workgroup_size(64)
 fn gv(@builtin(global_invocation_id) gid: vec3u,
       @builtin(num_workgroups) nw: vec3u,
@@ -409,11 +425,12 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
   let ghostSlot = rem / 3u;
   let ghostIdx = ghostList[ghostSlot];
 
-  let outOffset = ((ghostSlot * 3u + channel) * vertsPerGrid + vIdx) * 2u;
-  verts[outOffset + 1u] = vec4f(0.0); // invalid unless traced below
+  let outBase = ((ghostSlot * 3u + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
+  verts[outBase + 1u] = vec4f(0.0); // invalid unless traced below
 
+  let singlePass = P.g.z > 0.5;
   var L = normalize(P.a.xyz);
-  if (P.a.w > 0.0) {
+  if (!singlePass && P.a.w > 0.0) {
     let q = r2Sequence(u32(P.f.y));
     L = diskJitter(L, q.x, q.y, P.a.w);
   }
@@ -428,15 +445,108 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
     mix(bb.x, bb.y, f32(vIdx % vertsPerSide) / f32(gridN)),
     mix(bb.z, bb.w, f32(vIdx / vertsPerSide) / f32(gridN))
   );
+  let origin = rotv(p, zi.cosPhi, zi.sinPhi);
 
-  let res = trace(ghostIdx, channel, rotv(p, zi.cosPhi, zi.sinPhi), L, false);
+  let res = trace(ghostIdx, channel, origin, L, false);
   if (!res.ok) {
     return;
   }
 
-  let cellArea = (bb.y - bb.x) * (bb.w - bb.z) / f32(gridN * gridN);
-  verts[outOffset]      = vec4f(res.s, res.a);
-  verts[outOffset + 1u] = vec4f(res.rho, res.tau, 1.0, cellArea);
+  // A cell is split into two triangles, each of which carries half of the cell's pupil area
+  let triPupilArea = 0.5 * (bb.y - bb.x) * (bb.w - bb.z) / f32(gridN * gridN);
+  verts[outBase]      = vec4f(res.s, res.a);
+  verts[outBase + 1u] = vec4f(res.rho, res.tau, 1.0, triPupilArea);
+
+  if (singlePass) {
+    let T1 = diskFrameT1(L);
+    let T2 = cross(L, T1);
+    let r1 = trace(ghostIdx, channel, origin, normalize(L + T1 * P.a.w), false);
+    let r2 = trace(ghostIdx, channel, origin, normalize(L + T2 * P.a.w), false);
+    // A failed neighbour trace leaves that derivative at zero (the vertex is simply not smeared that way)
+    var ds = vec4f(0.0);
+    var da = vec4f(0.0);
+    var dr = vec4f(0.0);
+    if (r1.ok) {
+      ds = vec4f(r1.s - res.s, ds.zw);
+      da = vec4f(r1.a - res.a, da.zw);
+      dr.x = r1.rho - res.rho;
+    }
+    if (r2.ok) {
+      ds = vec4f(ds.xy, r2.s - res.s);
+      da = vec4f(da.xy, r2.a - res.a);
+      dr.y = r2.rho - res.rho;
+    }
+    verts[outBase + 2u] = ds;
+    verts[outBase + 3u] = da;
+    verts[outBase + 4u] = dr;
+  }
+}
+
+// ---- Scatter one triangle into the fixed-point buffer ---------------------------
+// q: corners in pixels, ap: aperture coordinates, rho: normalised radius at the corners.
+// energy is the total energy of the triangle (tau * pupil area * multiplier). Fragments are
+// clipped by the interpolated rho and by the iris; triangles under one pixel are splatted at
+// their centroid.
+fn scatterTri(q0: vec2f, q1: vec2f, q2: vec2f, ap0: vec2f, ap1: vec2f, ap2: vec2f,
+              rho0: f32, rho1: f32, rho2: f32, energy: f32, channel: u32) {
+  let W = P.c.z;
+  let H = P.c.w;
+  let Wi = i32(W);
+  let Hi = i32(H);
+
+  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
+  let triArea = abs(det) * 0.5;
+
+  let bbMin = min(q0, min(q1, q2));
+  let bbMax = max(q0, max(q1, q2));
+
+  if (bbMax.x < 0.0 || bbMax.y < 0.0 || bbMin.x >= W || bbMin.y >= H) {
+    return;
+  }
+  if (bbMax.x - bbMin.x > 2.0 * W || bbMax.y - bbMin.y > 2.0 * H) {
+    return;
+  }
+
+  // Sub-pixel triangle: splat all energy at the centroid
+  if (triArea < 1.0) {
+    let centroid = (q0 + q1 + q2) / 3.0;
+    let ix = i32(floor(centroid.x));
+    let iy = i32(floor(centroid.y));
+    let rho = (rho0 + rho1 + rho2) / 3.0;
+    let ap = (ap0 + ap1 + ap2) / 3.0;
+
+    if (ix < 0 || iy < 0 || ix >= Wi || iy >= Hi || rho > 1.0 || !irisOK(ap)) {
+      return;
+    }
+    splat(u32((iy * Wi + ix) * 3) + channel, u32(energy * 1.0e8 + 0.5));
+    return;
+  }
+
+  let x0 = max(i32(floor(bbMin.x)), 0);
+  let x1 = min(i32(ceil(bbMax.x)), Wi - 1);
+  let y0 = max(i32(floor(bbMin.y)), 0);
+  let y1 = min(i32(ceil(bbMax.y)), Hi - 1);
+  let density = energy / triArea;
+  let fixedDensity = density * 1.0e8;
+
+  for (var y = y0; y <= y1; y++) {
+    for (var x = x0; x <= x1; x++) {
+      let p = vec2f(f32(x) + 0.5, f32(y) + 0.5);
+      let w0 = ((q1.x - p.x) * (q2.y - p.y) - (q1.y - p.y) * (q2.x - p.x)) / det;
+      let w1 = ((q2.x - p.x) * (q0.y - p.y) - (q2.y - p.y) * (q0.x - p.x)) / det;
+      let w2 = 1.0 - w0 - w1;
+      if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) {
+        continue;
+      }
+
+      let ap  = w0 * ap0 + w1 * ap1 + w2 * ap2;
+      let rho = w0 * rho0 + w1 * rho1 + w2 * rho2;
+      if (rho > 1.0 || !irisOK(ap)) {
+        continue;
+      }
+      splat(u32((y * Wi + x) * 3) + channel, u32(fixedDensity + 0.5));
+    }
+  }
 }
 
 // ---- Entry: software rasterizer for the Hullin grid --------------------------
@@ -470,12 +580,15 @@ fn rs(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: ve
   }
 
   let base = (ghostSlot * 3u + channel) * vertsPerGrid;
-  let a0 = verts[(base + ia) * 2u];
-  let b0 = verts[(base + ia) * 2u + 1u];
-  let a1 = verts[(base + ib) * 2u];
-  let b1 = verts[(base + ib) * 2u + 1u];
-  let a2 = verts[(base + ic) * 2u];
-  let b2 = verts[(base + ic) * 2u + 1u];
+  let va = (base + ia) * VERT_VEC4;
+  let vb = (base + ib) * VERT_VEC4;
+  let vc = (base + ic) * VERT_VEC4;
+  let a0 = verts[va];
+  let b0 = verts[va + 1u];
+  let a1 = verts[vb];
+  let b1 = verts[vb + 1u];
+  let a2 = verts[vc];
+  let b2 = verts[vc + 1u];
 
   if (b0.z < 0.5 || b1.z < 0.5 || b2.z < 0.5) {
     return;
@@ -484,47 +597,110 @@ fn rs(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: ve
   let W = P.c.z;
   let H = P.c.w;
   let K = P.d.x;
-  let Wi = i32(W);
-  let Hi = i32(H);
-
   let q0 = vec2f(W * 0.5 - a0.x * K, H * 0.5 + a0.y * K);
   let q1 = vec2f(W * 0.5 - a1.x * K, H * 0.5 + a1.y * K);
   let q2 = vec2f(W * 0.5 - a2.x * K, H * 0.5 + a2.y * K);
+  let energy = (b0.y + b1.y + b2.y) / 3.0 * b0.w * P.e.w;
 
-  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
-  let triArea = abs(det) * 0.5;
-  let pupilArea = b0.w;
+  if (P.g.z < 0.5) {
+    scatterTri(q0, q1, q2, a0.zw, a1.zw, a2.zw, b0.x, b1.x, b2.x, energy, channel);
+    return;
+  }
+
+  // ---- Single-pass sun disk ---------------------------------------------------
+  // For a point u on the sun disk (|u| <= 1) every output is linear in u:
+  //   out(u) = out + d(out)/du * u.x + d(out)/dv * u.y
+  // so the beam triangle is shifted by J u (in pixels) and its rho / aperture coordinates
+  // change accordingly. The sun image of a ghost is the average over all u, which is
+  // evaluated by sampling u:
+  //  * small triangles: scatter nSun shifted copies (each carrying 1/nSun of the energy);
+  //  * large triangles: gather per pixel. Pixels deep inside the triangle see the whole sun
+  //    disk and take the full density with a single atomic add; only the rim is sampled.
+  let nSun = max(1u, u32(P.g.w));
+  let invN = 1.0 / f32(nSun);
+  let seed = u32(P.d.y);
+  let sa = verts[va + 2u];
+  let sb = verts[vb + 2u];
+  let sc = verts[vc + 2u];
+  let fa = verts[va + 3u];
+  let fb = verts[vb + 3u];
+  let fc = verts[vc + 3u];
+  let ga = verts[va + 4u];
+  let gb = verts[vb + 4u];
+  let gc = verts[vc + 4u];
+
+  // pixel-space columns of J per vertex (sensor x is mirrored, y is flipped)
+  let J1a = vec2f(-sa.x, sa.y) * K;
+  let J1b = vec2f(-sb.x, sb.y) * K;
+  let J1c = vec2f(-sc.x, sc.y) * K;
+  let J2a = vec2f(-sa.z, sa.w) * K;
+  let J2b = vec2f(-sb.z, sb.w) * K;
+  let J2c = vec2f(-sc.z, sc.w) * K;
 
   let bbMin = min(q0, min(q1, q2));
   let bbMax = max(q0, max(q1, q2));
+  let size = max(bbMax.x - bbMin.x, bbMax.y - bbMin.y);
+  let c1 = (J1a + J1b + J1c) / 3.0;
+  let c2 = (J2a + J2b + J2c) / 3.0;
+  let reach = sqrt(dot(c1, c1) + dot(c2, c2));   // bound of |J u| for |u| <= 1
+  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
+  let triArea = abs(det) * 0.5;
 
-  if (bbMax.x < 0.0 || bbMax.y < 0.0 || bbMin.x >= W || bbMin.y >= H) {
+  if (bbMax.x + reach < 0.0 || bbMax.y + reach < 0.0 || bbMin.x - reach >= W || bbMin.y - reach >= H) {
     return;
   }
-  if (bbMax.x - bbMin.x > 2.0 * W || bbMax.y - bbMin.y > 2.0 * H) {
-    return;
-  }
 
-  // Sub-pixel triangle: splat all energy at the centroid
-  if (triArea < 1.0) {
-    let centroid = (q0 + q1 + q2) / 3.0;
-    let ix = i32(floor(centroid.x));
-    let iy = i32(floor(centroid.y));
-    let rho = (b0.x + b1.x + b2.x) / 3.0;
-    let ap  = (a0.zw + a1.zw + a2.zw) / 3.0;
-    let tau = (b0.y + b1.y + b2.y) / 3.0;
-
-    if (ix < 0 || iy < 0 || ix >= Wi || iy >= Hi || rho > 1.0 || !irisOK(ap)) {
-      return;
+  if (size <= 3.0 * reach + 4.0 || triArea < 1.0) {
+    // ---- scatter nSun shifted copies; per-triangle rotation decorrelates neighbours
+    let rot = vec2f(rnd(idx * 2u + seed * 7919u + 1u), rnd(idx * 2u + seed * 7919u + 2u));
+    for (var k = 0u; k < nSun; k++) {
+      let xi = fract(r2Sequence(seed * nSun + k) + rot);
+      let u = unitDisk(xi.x, xi.y);
+      scatterTri(
+        q0 + J1a * u.x + J2a * u.y, q1 + J1b * u.x + J2b * u.y, q2 + J1c * u.x + J2c * u.y,
+        a0.zw + fa.xy * u.x + fa.zw * u.y, a1.zw + fb.xy * u.x + fb.zw * u.y, a2.zw + fc.xy * u.x + fc.zw * u.y,
+        b0.x + ga.x * u.x + ga.y * u.y, b1.x + gb.x * u.x + gb.y * u.y, b2.x + gc.x * u.x + gc.y * u.y,
+        energy * invN, channel);
     }
-    splat(u32((iy * Wi + ix) * 3) + channel, u32(tau * pupilArea * P.e.w * 1.0e8 + 0.5));
     return;
   }
 
-  let x0 = max(i32(floor(bbMin.x)), 0);
-  let x1 = min(i32(ceil(bbMax.x)), Wi - 1);
-  let y0 = max(i32(floor(bbMin.y)), 0);
-  let y1 = min(i32(ceil(bbMax.y)), Hi - 1);
+  // ---- gather
+  let Wi = i32(W);
+  let Hi = i32(H);
+  let density = energy / triArea;
+
+  // gradients of the barycentric weights with respect to the pixel position
+  let gw0 = vec2f(q1.y - q2.y, q2.x - q1.x) / det;
+  let gw1 = vec2f(q2.y - q0.y, q0.x - q2.x) / det;
+  let gw2 = -gw0 - gw1;
+  // change of each weight for a sun offset u: w_i(p - J u) = w_i(p) - Wj_i . u
+  let Wj0 = vec2f(dot(gw0, c1), dot(gw0, c2));
+  let Wj1 = vec2f(dot(gw1, c1), dot(gw1, c2));
+  let Wj2 = vec2f(dot(gw2, c1), dot(gw2, c2));
+  // rho(p, u): rho at the shifted position plus the sun derivative of the vertices
+  let gRho = b0.x * gw0 + b1.x * gw1 + b2.x * gw2;
+  let dRho = vec2f(ga.x + gb.x + gc.x, ga.y + gb.y + gc.y) / 3.0;
+  let rhoU = vec2f(dRho.x - dot(gRho, c1), dRho.y - dot(gRho, c2));
+  // aperture(p, u), same construction
+  let gApX = a0.z * gw0 + a1.z * gw1 + a2.z * gw2;
+  let gApY = a0.w * gw0 + a1.w * gw1 + a2.w * gw2;
+  let dAp1 = (fa.xy + fb.xy + fc.xy) / 3.0;
+  let dAp2 = (fa.zw + fb.zw + fc.zw) / 3.0;
+  let apUx = vec2f(dAp1.x - dot(gApX, c1), dAp2.x - dot(gApX, c2));
+  let apUy = vec2f(dAp1.y - dot(gApY, c1), dAp2.y - dot(gApY, c2));
+
+  // margins for "inside for every u"
+  let mW = vec3f(length(Wj0), length(Wj1), length(Wj2));
+  let mRho = length(rhoU);
+  let mAp = sqrt(dot(apUx, apUx) + dot(apUy, apUy));
+  let nb = P.c.y;
+  let irisIn = select(P.c.x, P.c.x * cos(3.14159265 / nb), nb >= 3.0);
+
+  let x0 = max(i32(floor(bbMin.x - reach)), 0);
+  let x1 = min(i32(ceil(bbMax.x + reach)), Wi - 1);
+  let y0 = max(i32(floor(bbMin.y - reach)), 0);
+  let y1 = min(i32(ceil(bbMax.y + reach)), Hi - 1);
 
   for (var y = y0; y <= y1; y++) {
     for (var x = x0; x <= x1; x++) {
@@ -532,19 +708,42 @@ fn rs(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: ve
       let w0 = ((q1.x - p.x) * (q2.y - p.y) - (q1.y - p.y) * (q2.x - p.x)) / det;
       let w1 = ((q2.x - p.x) * (q0.y - p.y) - (q2.y - p.y) * (q0.x - p.x)) / det;
       let w2 = 1.0 - w0 - w1;
-      if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) {
+      let w = vec3f(w0, w1, w2);
+
+      // certainly outside for every u
+      if (any(w + mW < vec3f(0.0))) {
         continue;
       }
 
-      let ap  = w0 * a0.zw + w1 * a1.zw + w2 * a2.zw;
-      let rho = w0 * b0.x  + w1 * b1.x  + w2 * b2.x;
-      let tau = w0 * b0.y  + w1 * b1.y  + w2 * b2.y;
-      if (rho > 1.0 || !irisOK(ap)) {
-        continue;
-      }
+      let ap = w0 * a0.zw + w1 * a1.zw + w2 * a2.zw;
+      let rho = w0 * b0.x + w1 * b1.x + w2 * b2.x;
+      var coverage = 1.0;
 
-      let energy = tau * pupilArea / triArea * P.e.w;
-      splat(u32((y * Wi + x) * 3) + channel, u32(energy * 1.0e8 + 0.5));
+      // certainly inside for every u?
+      let inside = all(w - mW >= vec3f(0.0)) && rho + mRho <= 1.0 && length(ap) + mAp <= irisIn;
+      if (!inside) {
+        let pix = u32(y * Wi + x);
+        let rot = vec2f(rnd(pix * 2654435u + seed * 31u + 3u), rnd(pix * 40503u + seed * 57u + 5u));
+        var hits = 0.0;
+        for (var k = 0u; k < nSun; k++) {
+          let xi = fract(r2Sequence(seed * nSun + k) + rot);
+          let u = unitDisk(xi.x, xi.y);
+          let wu = w - vec3f(dot(Wj0, u), dot(Wj1, u), dot(Wj2, u));
+          if (any(wu < vec3f(0.0))) {
+            continue;
+          }
+          let rhoK = rho + dot(rhoU, u);
+          let apK = ap + vec2f(dot(apUx, u), dot(apUy, u));
+          if (rhoK > 1.0 || !irisOK(apK)) {
+            continue;
+          }
+          hits += 1.0;
+        }
+        coverage = hits * invN;
+      }
+      if (coverage > 0.0) {
+        splat(u32((y * Wi + x) * 3) + channel, u32(density * coverage * 1.0e8 + 0.5));
+      }
     }
   }
 }
@@ -616,16 +815,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
     tau = res.tau;
   } else {
     let deg = u32(P.b.y);
-    let e0 = evalZone(zi.i0, channel, p, deg);
-    let e1 = evalZone(zi.i1, channel, p, deg);
+    let qn = q * 2.0 - vec2f(1.0);   // same normalised coordinate in both zones
+    let e0 = evalZone(zi.i0, channel, qn, deg);
+    let e1 = evalZone(zi.i1, channel, qn, deg);
     sensorPos   = rotv(vec2f(mix(e0[0], e1[0], zi.frac), mix(e0[1], e1[1], zi.frac)), zi.cosPhi, zi.sinPhi);
     aperturePos = rotv(vec2f(mix(e0[2], e1[2], zi.frac), mix(e0[3], e1[3], zi.frac)), zi.cosPhi, zi.sinPhi);
     tau = mix(e0[4], e1[4], zi.frac);
-    rho = mix(
-      evalMask(zi.i0, zones[zi.i0 * 2u], p),
-      evalMask(zi.i1, zones[zi.i1 * 2u], p),
-      zi.frac
-    );
+    rho = mix(evalMask(zi.i0, qn), evalMask(zi.i1, qn), zi.frac);
   }
 
   if (rho > 1.0 || tau <= 0.0 || !irisOK(aperturePos)) {
@@ -668,6 +864,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
 // ---------------------------------------------------------------------------
 const HW_SOURCE = `
 ${WGSL_COMMON}
+
+const VERT_VEC4 = ${VERT_VEC4}u;
 
 @group(0) @binding(1) var<storage, read> verts: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> acc: array<atomic<u32>>;
@@ -716,12 +914,12 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   }
 
   let base = (ghostSlot * 3u + channel) * vertsPerGrid;
-  let a0 = verts[(base + ia) * 2u];
-  let b0 = verts[(base + ia) * 2u + 1u];
-  let a1 = verts[(base + ib) * 2u];
-  let b1 = verts[(base + ib) * 2u + 1u];
-  let a2 = verts[(base + ic) * 2u];
-  let b2 = verts[(base + ic) * 2u + 1u];
+  let a0 = verts[(base + ia) * VERT_VEC4];
+  let b0 = verts[(base + ia) * VERT_VEC4 + 1u];
+  let a1 = verts[(base + ib) * VERT_VEC4];
+  let b1 = verts[(base + ib) * VERT_VEC4 + 1u];
+  let a2 = verts[(base + ic) * VERT_VEC4];
+  let b2 = verts[(base + ic) * VERT_VEC4 + 1u];
   if (b0.z < 0.5 || b1.z < 0.5 || b2.z < 0.5) {
     return out;
   }

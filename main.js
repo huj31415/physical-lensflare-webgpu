@@ -12,20 +12,24 @@ const PARAM_STRIDE = 256;         // dynamic-offset alignment: one param block p
 const ACC_MAX_FRAMES = 1023;      // history window (running average, then exponential)
 const SUN_ANGULAR_RADIUS = 0.0047; // rad
 const DENOISE_RADIUS = 2;
+const GRID_MAX = 64;               // largest Hullin grid (cells per side)
 
 // ---------------------------------------------------------------------------
 // UI
 // ---------------------------------------------------------------------------
 // [id, label, min, max, step, default]  (iris / iso ranges are set per lens)
 const SLIDERS = [
-  ['deg', 'Polynomial degree (1 = linear)', 1, 5, 1, 3],
+  ['deg', 'Polynomial degree (1 = linear)', 1, 5, 1, 5],
   ['spp', 'log2 samples per ghost and channel', 10, 20, 1, 15],
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
   ['sun', 'Sun size ×', 0, 8, 0.1, 1],
   ['expo', 'Exposure (log10)', 3, 8, 0.1, 5],
-  ['iso', 'Isolate ghost (−1 = all)', -1, 100, 1, -1],
-  ['grid', 'Hullin 2011 grid cells per side', 8, 64, 4, 32],
-  ['hjit', 'Hullin sun-jitter passes per frame', 1, MAX_JITTER_PASSES, 1, 4],
+  ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 100],
+  ['vis', 'Hide ghosts dimmer than (display level /255)', 0, 8, 0.05, 0.5],
+  ['iso', 'Isolate ghost (−1 = all, 0 = brightest)', -1, 100, 1, -1],
+  ['grid', 'Hullin 2011 grid cells per side', 8, GRID_MAX, 4, 32],
+  ['hjit', 'Hullin sun-jitter passes per frame (multi-pass)', 1, MAX_JITTER_PASSES, 1, 4],
+  ['hsun', 'Hullin sun-disk samples (single pass)', 1, 32, 1, 8],
   ['az', 'Sun azimuth', -0.6, 0.6, 0.01, 0.1],
   ['el', 'Sun elevation', -0.15, 0.6, 0.01, 0.12],
 ];
@@ -43,6 +47,10 @@ for (const [id] of SLIDERS) {
   $(id).oninput = () => updateLabel(id);
   updateLabel(id);
 }
+
+// Culling by rank changes which ghosts live on the GPU, so it is applied when the slider is released
+$('keep').onchange = () => applyGhostKeep();
+$('grid').addEventListener('input', () => ensureVertBuffer());
 
 $('title').onclick = () => $('settings').classList.toggle('hidden');
 
@@ -108,7 +116,9 @@ let accBuffers = [], histBuffers = [], dummyTarget, dummyView;
 let lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer;
 let computeBindGroups = [], hwBindGroups = [], renderBindGroup;
 
-let M = null;                 // current lens model (optics.js)
+let M = null;                 // model on the GPU: the brightest `keep` % of the ghosts of fullModel (optics.js)
+let fullModel = null;         // fitted model with every ghost that can reach the sensor
+let vertCapGrid = 0;          // grid size the Hullin vertex buffer was allocated for
 let lensIndex = DEFAULT_LENS;
 let isBusy = true;            // true while loading a lens or benchmarking
 let frameCount = 0, lastFpsTime = performance.now();
@@ -129,7 +139,7 @@ async function checkShader(module, name) {
 }
 
 function rebuildBindGroups() {
-  if (!M || !width) return;
+  if (!M || !width || !vertBuffer) return;
   const bind = (layout, entries) => device.createBindGroup({
     layout,
     entries: entries.map((resource, binding) => ({ binding, resource })),
@@ -146,6 +156,9 @@ function rebuildBindGroups() {
   }
   renderBindGroup = bind(renderPipeline.getBindGroupLayout(0), [buf(renderUniform), buf(histBuffers[0]), buf(histBuffers[1])]);
 }
+
+// Half diagonal of the displayed image on the sensor (mm)
+const sensorRadiusMm = () => Math.hypot(width, height) / (2 * pixelScale);
 
 function resize() {
   const dpr = Math.min(devicePixelRatio || 1, 2);
@@ -165,13 +178,17 @@ function resize() {
 
   accFrames = 0;
   rebuildBindGroups();
+  if (needsRefit()) loadLens(lensIndex);   // a taller window than the one the fit was made for
 }
+
+// The polynomial fit only covers a region of interest on the sensor (see optics.js)
+const needsRefit = () => !isBusy && fullModel && fullModel.roi < sensorRadiusMm() * ROI_PER_IMAGE_RADIUS - 0.5;
 
 // ---------------------------------------------------------------------------
 // Lens loading: parse -> fit (CPU) -> upload
 // ---------------------------------------------------------------------------
 function uploadModel(model) {
-  [lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer].forEach(b => b && b.destroy());
+  [lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer].forEach(b => b && b.destroy());
 
   const lensData = new Float32Array(model.NUM_SURFACES * 8);
   model.LENS.forEach((s, k) => {
@@ -192,7 +209,28 @@ function uploadModel(model) {
   zoneBuffer = createBufferWithData(model.zones, STORAGE);
   coefBuffer = createBufferWithData(model.coefs, STORAGE);
   ghostListBuffer = device.createBuffer({ size: Math.max(16, model.NUM_GHOSTS * 4), usage: STORAGE | GPUBufferUsage.COPY_DST });
-  vertBuffer = device.createBuffer({ size: Math.max(1, model.NUM_GHOSTS) * 3 * 65 * 65 * 32, usage: STORAGE });
+  vertCapGrid = 0;
+  ensureVertBuffer(model);
+}
+
+// Hullin grid vertices: VERT_VEC4 vec4f for every (ghost, channel, grid vertex). The buffer is
+// sized for the current grid setting (and grown on demand), and the grid slider is limited so
+// that it never exceeds what the device can bind.
+function ensureVertBuffer(model = M) {
+  if (!model || !device) return;
+  const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+  const bytesPerVertex = Math.max(1, model.NUM_GHOSTS) * 3 * VERT_VEC4 * 16;
+  const maxGrid = Math.max(8, Math.min(GRID_MAX, Math.floor(Math.sqrt(limit / bytesPerVertex)) - 1));
+  const gridEl = $('grid');
+  gridEl.max = maxGrid;
+  if (+gridEl.value > maxGrid) { gridEl.value = maxGrid; updateLabel('grid'); }
+
+  const want = Math.min(maxGrid, Math.ceil(+gridEl.value / 8) * 8);
+  if (vertBuffer && want <= vertCapGrid) return;
+  if (vertBuffer) vertBuffer.destroy();
+  vertCapGrid = want;
+  vertBuffer = device.createBuffer({ size: bytesPerVertex * (want + 1) ** 2, usage: GPUBufferUsage.STORAGE });
+  rebuildBindGroups();
 }
 
 function configureSlidersForLens(model) {
@@ -206,6 +244,19 @@ function configureSlidersForLens(model) {
   set('iso', -1, model.NUM_GHOSTS - 1, 1, -1);
 }
 
+// Upload the brightest `keep` % of the fitted ghosts (brightest first, so isolate index 0 is the brightest)
+function applyGhostKeep() {
+  if (!fullModel) return;
+  M = subsetGhosts(fullModel, getVal('keep') / 100);
+  uploadModel(M);
+  const iso = $('iso');
+  iso.max = Math.max(-1, M.NUM_GHOSTS - 1);
+  if (+iso.value > +iso.max) iso.value = iso.max;
+  updateLabel('iso');
+  accFrames = 0;
+  rebuildBindGroups();
+}
+
 async function loadLens(index) {
   isBusy = true;
   const select = $('lensSel');
@@ -215,24 +266,23 @@ async function loadLens(index) {
     model.coatMode = $('coat').checked ? 1 : 0;
     await fitGhostPolynomials(model, (g, n) => {
       $('info').textContent = `Fitting ${lensLabel(pbrtDatStrings[index], index)}\nghost ${g}/${n}`;
-    });
-    uploadModel(model);
-    M = model;
+    }, { roi: sensorRadiusMm() });
+    fullModel = model;
     lensIndex = index;
     select.value = index;
     configureSlidersForLens(model);
-    accFrames = 0;
-    rebuildBindGroups();
+    applyGhostKeep();
   } catch (e) {
     $('info').textContent = 'Lens load failed: ' + e.message;
     console.error(e);
     select.value = lensIndex;
-    isBusy = !M;
+    isBusy = !fullModel;
     select.disabled = $('coat').disabled = false;
     return;
   }
   select.disabled = $('coat').disabled = false;
   isBusy = false;
+  if (needsRefit()) loadLens(lensIndex);
 }
 
 // ---------------------------------------------------------------------------
@@ -241,13 +291,19 @@ async function loadLens(index) {
 // Chooses which ghosts to simulate and uploads their indices.
 function prepareFrame() {
   updateCamera();
-  const sensorRadius = Math.hypot(width, height) / (2 * pixelScale);
-  const list = activeGhosts(M, cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'), sensorRadius, getVal('iso'));
+  const fade = smoothstep(-0.03, 0.03, cam.sun[1]);
+
+  // Visibility cut: a ghost is hidden when its brighter parts stay below `vis` display levels.
+  // Displayed value = 1 - exp(-pixel * exposure), pixel = flux density * fade / pixelScale^2.
+  const level = getVal('vis') / 255;
+  const minScore = level > 0 ? (-Math.log1p(-level) / 10 ** getVal('expo')) * pixelScale * pixelScale / Math.max(fade, 1e-6) : 0;
+
+  const list = activeGhosts(M, cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'), sensorRadiusMm(), getVal('iso'), minScore);
   if (list.length) device.queue.writeBuffer(ghostListBuffer, 0, list);
-  return { count: list.length, fade: smoothstep(-0.03, 0.03, cam.sun[1]), seed: 0, accFrames: 0 };
+  return { count: list.length, key: list.join(), fade, seed: 0, accFrames: 0 };
 }
 
-function packParams(method, jitterIdx, passes, frame) {
+function packParams(method, jitterIdx, passes, frame, singlePass) {
   return new Float32Array([
     ...cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'),
     method === 0 ? 0 : 1, method === 2 ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
@@ -255,19 +311,23 @@ function packParams(method, jitterIdx, passes, frame) {
     pixelScale, frame.seed, frame.count, 0,
     D_THETA, NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
-    frame.accFrames, M.maskBase, 0, 0,
+    frame.accFrames, M.maskBase, singlePass ? 1 : 0, getVal('hsun'),
   ]);
 }
 
 // method: 0 exact ray trace, 1 polynomial, 2 Hullin grid; useHw selects the raster path for Hullin.
-function encodeScatter(encoder, bufIdx, method, useHw, frame) {
+// sunMode (Hullin only): 0 = jitter the light per pass (re-trace), 1 = single pass with offset rays
+function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('sunmode')) {
   encoder.clearBuffer(accBuffers[bufIdx]);
 
-  const jitter = method === 2 && SUN_ANGULAR_RADIUS * getVal('sun') > 0;
+  const hasSun = method === 2 && SUN_ANGULAR_RADIUS * getVal('sun') > 0;
+  const singlePass = hasSun && sunMode === 1;
+  if (singlePass) useHw = false;                       // the single-pass rasterizer is the compute one
+  const jitter = hasSun && !singlePass;
   const passes = jitter ? Math.min(getVal('hjit'), MAX_JITTER_PASSES) : 1;
   const slots = method === 2 ? passes : 1;
   for (let k = 0; k < slots; k++) {
-    device.queue.writeBuffer(paramBuffers[bufIdx], k * PARAM_STRIDE, packParams(method, frame.seed * passes + k, passes, frame));
+    device.queue.writeBuffer(paramBuffers[bufIdx], k * PARAM_STRIDE, packParams(method, frame.seed * passes + k, passes, frame, singlePass));
   }
 
   const dispatch = (pipeline, threads, slot) => {
@@ -306,9 +366,9 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame) {
 }
 
 // Everything that changes the flare image (display-only settings are excluded).
-function stateSignature() {
-  const ids = ['method', 'view', 'raster', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit'];
-  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').checked]);
+function stateSignature(ghostKey) {
+  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit', 'hsun', 'keep'];
+  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').checked, ghostKey]);
 }
 
 function renderFrame() {
@@ -320,7 +380,7 @@ function renderFrame() {
 
   // Temporal accumulation (any method): restart whenever the image-defining state changes
   const accumulate = $('acc').checked;
-  const signature = stateSignature();
+  const signature = stateSignature(frame.key);   // the visible ghost set is part of the image state
   if (!accumulate || signature !== lastSignature) { accFrames = 0; accSeed = 0; }
   lastSignature = signature;
   frame.accFrames = accFrames;
@@ -358,9 +418,13 @@ function renderFrame() {
     const now = performance.now();
     const sunAngleDeg = Math.acos(Math.max(-1, Math.min(1, cam.lightDir[2]))) * 180 / Math.PI;
     const fps = (20000 / (now - lastFpsTime)).toFixed(0);
+    const iso = getVal('iso');
+    const isoInfo = iso >= 0 && iso < M.NUM_GHOSTS
+      ? `Isolated: surfaces [${M.ghosts[iso]}], brightness ${(100 * M.ghostScore[iso] / M.ghostScore[0]).toPrecision(2)}% of the brightest\n` : '';
     $('info').textContent =
       `Sun angle off axis ${sunAngleDeg.toFixed(1)}°\n` +
-      `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS}\n` +
+      `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
+      `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
       `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
       (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
     lastFpsTime = now;
@@ -379,15 +443,16 @@ $('bench').onclick = async () => {
     [`Polynomial deg ${getVal('deg')}`, 1, false],
     [`Hullin grid ${getVal('grid')}, compute raster`, 2, false],
     ...(hwPipeline ? [[`Hullin grid ${getVal('grid')}, hardware raster`, 2, true]] : []),
+    ...(SUN_ANGULAR_RADIUS * getVal('sun') > 0 ? [[`Hullin grid ${getVal('grid')}, single-pass sun disk`, 2, false, 1]] : []),
   ];
 
   const lines = [];
-  for (const [label, method, useHw] of runs) {
+  for (const [label, method, useHw, sunMode] of runs) {
     let t0;
     for (let i = 0; i < 23; i++) {
       if (i === 3) t0 = performance.now();   // 3 warm-up runs
       const enc = device.createCommandEncoder();
-      encodeScatter(enc, 0, method, useHw, frame);
+      encodeScatter(enc, 0, method, useHw, frame, sunMode ?? 0);
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
     }

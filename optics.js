@@ -22,11 +22,35 @@ const POLY_TERMS = 21;      // total degree <= 5
 const POLY_OUTPUTS = 5;
 const FIT_STRIDE = 112;     // 105 coefficients + tauMax + padding
 
-const SCAN_N = 29;          // coarse scan resolution for the pupil bounding box
+// Pupil bounding-box search (per ghost and zone). A coarse scan finds the valid region;
+// if it finds (almost) nothing the pupil is rescanned finely (large pupils such as the
+// Itoh zoom otherwise lose ghosts), then the box is refined around what was found.
+const SCAN_N = 33;
+const SCAN_FINE_N = 65;
+const REFINE_N = 25;
+const REFINE_ITERS = 2;
+
 const FIT_N = 16;           // Chebyshev nodes per axis for the least-squares fit
 const MASK_N = 24;          // per-zone lookup grid of rho (ghost outline)
-const MASK_RHO_CAP = 4;     // value stored where the trace fails or escapes
+const MASK_RHO_CAP = 2.5;   // value stored where the trace fails or escapes
 const FIT_RHO_MAX = 1.3;    // fit only rays that are valid or near-valid
+
+// Region of interest on the sensor. Rays that land far outside the image are irrelevant
+// but have huge excursions (up to 100+ mm for grazing rays) that dominate a least-squares
+// fit and wreck the accuracy where it matters. Such rays are treated as invalid: they
+// shrink the bounding box, are masked, and are excluded from the fit. The ROI must cover
+// the displayed image (half diagonal), so it is passed in by the application.
+const MIN_ROI_MM = 24;
+const ROI_PER_IMAGE_RADIUS = 1.25;
+const FIT_ROI_MARGIN = 1.15;    // fit slightly beyond the ROI so the polynomial is accurate at its edge
+const FIT_IRIS_MARGIN = 1.25;   // likewise for the (fully open) iris radius
+
+// Ghost brightness score (used for culling). Evaluated per ghost and zone from a
+// MASK_N x MASK_N grid of traces: flux per sensor area of every grid cell, then the
+// flux-weighted upper tail of that distribution = how bright the ghost's brighter parts get.
+const VIS_RADIUS_MM = 20;       // only the part within this distance of the optical axis counts
+const VIS_MIN_AREA_MM2 = 1e-3;  // ~1 pixel; bounds the density of near-singular caustic cells
+const SCORE_ENERGY_TAIL = 0.02; // score = flux density exceeded by the brightest 2% of the flux
 
 // Coatings
 const COAT_FLAT = 0.15;         // legacy: flat multiplier on Fresnel reflectance
@@ -49,7 +73,8 @@ function parsePBRTLens(datText) {
   for (const rawLine of datText.split('\n')) {
     const line = rawLine.split('#')[0].trim();
     if (!line) continue;
-    const vals = line.split(/\s+/).map(Number);
+    // "air" is accepted as a refractive index of 1
+    const vals = line.split(/\s+/).map(tok => (tok.toLowerCase() === 'air' ? 1 : Number(tok)));
     if (vals.length < 4 || vals.some(Number.isNaN)) continue;
 
     const [radius, thickness, rawIOR, apertureDiam] = vals;
@@ -266,49 +291,116 @@ function solveLinearSystem(A, Y, n, m) {
 // ---- Polynomial + mask fit ---------------------------------------------------
 // Per ghost and zone (light angle) we store:
 //  * the pupil bounding box [u0,u1]x[v0,v1] and validity,
-//  * a MASK_N x MASK_N grid of rho (max normalised radius) -> exact ghost outline,
+//  * a MASK_N x MASK_N grid of max(rho, |sensor|/ROI) -> exact ghost outline (<= 1 inside),
 //  * for every channel and every degree 1..5 its own least-squares polynomial for
-//    sensor xy, aperture xy and tau (separate fits: truncating a degree-5 fit is
-//    only optimal with complete sampling, which masked samples break).
+//    sensor xy, aperture xy and log(tau) (separate fits: truncating a degree-5 fit is
+//    only optimal with complete sampling, which masked samples break),
+//  * the brightness score used for culling.
+// All polynomials and masks are parametrised by the *normalised* box coordinate in [-1,1]^2.
+// Between two zones the shader evaluates both at the same normalised coordinate while the
+// box itself is interpolated, so a polynomial is never used outside its own fit domain.
 const CHEB_NODES = Array.from({ length: FIT_N }, (_, i) => Math.cos(Math.PI * (i + 0.5) / FIT_N));
 
-function fitZone(M, g, m) {
-  const seq = M.GHOST_STEPS[g];
+// Bounding box (on the entrance pupil) of all rays that reach the sensor region of interest.
+function scanPupilBox(M, seq, dx, dz, isValid) {
   const R = M.PUPIL_RADIUS;
-  const irisR2 = M.LENS[M.IRIS_IDX][3] ** 2;
-  const theta = m * D_THETA, dx = Math.sin(theta), dz = Math.cos(theta);
-  const zoneIdx = g * NUM_ZONES + m;
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity, n = 0;
 
-  // 1. Coarse scan (green) for the bounding box of rays that reach the sensor
-  const step = (2 * R) / (SCAN_N - 1);
-  let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9, valid = 0;
-  for (let a = 0; a < SCAN_N; a++) {
-    for (let b = 0; b < SCAN_N; b++) {
-      const u = -R + a * step, v = -R + b * step;
-      if (u * u + v * v > R * R) continue;
-      const r = traceCPU(M, seq, 1, u, v, dx, 0, dz);
-      if (r && r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2) {
-        valid++;
+  const scan = (xa, xb, ya, yb, step) => {
+    const nx = Math.max(1, Math.min(96, Math.ceil((xb - xa) / step - 1e-9)));
+    const ny = Math.max(1, Math.min(96, Math.ceil((yb - ya) / step - 1e-9)));
+    const sx = (xb - xa) / nx, sy = (yb - ya) / ny;
+    for (let a = 0; a < nx; a++) {
+      for (let b = 0; b < ny; b++) {
+        const u = xa + (a + 0.5) * sx, v = ya + (b + 0.5) * sy;
+        if (u * u + v * v > R * R) continue;
+        if (!isValid(traceCPU(M, seq, 1, u, v, dx, 0, dz))) continue;
+        n++;
         u0 = Math.min(u0, u); u1 = Math.max(u1, u);
         v0 = Math.min(v0, v); v1 = Math.max(v1, v);
       }
     }
+  };
+
+  let step = 2 * R / SCAN_N;
+  scan(-R, R, -R, R, step);
+  if (n < 3) {
+    step = 2 * R / SCAN_FINE_N;
+    scan(-R, R, -R, R, step);
   }
-  if (valid < 3) return false;
+  if (n < 3) return null;
 
-  // Pad by 1.5 cells (red/blue shift slightly) and clamp to the pupil
+  for (let it = 0; it < REFINE_ITERS; it++) {
+    const xa = Math.max(-R, u0 - 1.5 * step), xb = Math.min(R, u1 + 1.5 * step);
+    const ya = Math.max(-R, v0 - 1.5 * step), yb = Math.min(R, v1 + 1.5 * step);
+    step = Math.max(xb - xa, yb - ya) / REFINE_N;
+    scan(xa, xb, ya, yb, step);
+  }
+
+  // Pad (the red and blue boxes differ slightly from the green one) and clamp to the pupil
   const pad = 1.5 * step;
-  u0 = Math.max(-R, u0 - pad); u1 = Math.min(R, u1 + pad);
-  v0 = Math.max(-R, v0 - pad); v1 = Math.min(R, v1 + pad);
+  return [Math.max(-R, u0 - pad), Math.min(R, u1 + pad), Math.max(-R, v0 - pad), Math.min(R, v1 + pad)];
+}
 
-  // 2. rho mask on a uniform grid (failed rays count as "far outside")
+// flux-weighted upper-tail flux density from the traced mask grid (see SCORE_ENERGY_TAIL)
+function brightnessScore(nodes, box) {
+  const du = (box[1] - box[0]) / (MASK_N - 1), dv = (box[3] - box[2]) / (MASK_N - 1);
+  const cells = [];
+  let total = 0;
+  for (let j = 0; j + 1 < MASK_N; j++) {
+    for (let i = 0; i + 1 < MASK_N; i++) {
+      const a = nodes[j * MASK_N + i], b = nodes[j * MASK_N + i + 1];
+      const c = nodes[(j + 1) * MASK_N + i + 1], d = nodes[(j + 1) * MASK_N + i];
+      if (!a || !b || !c || !d) continue;
+      const flux = 0.25 * (a.tau + b.tau + c.tau + d.tau) * du * dv;
+      const area = 0.5 * Math.abs((c.x - a.x) * (d.y - b.y) - (d.x - b.x) * (c.y - b.y));
+      cells.push([flux / Math.max(area, VIS_MIN_AREA_MM2), flux]);
+      total += flux;
+    }
+  }
+  if (!cells.length || total <= 0) return [0, 0];
+  cells.sort((p, q) => q[0] - p[0]);
+  let acc = 0;
+  for (const [density, flux] of cells) {
+    acc += flux;
+    if (acc >= SCORE_ENERGY_TAIL * total) return [density, total];
+  }
+  return [cells[cells.length - 1][0], total];
+}
+
+function fitZone(M, g, m) {
+  const seq = M.GHOST_STEPS[g];
+  const irisMax = M.LENS[M.IRIS_IDX][3];
+  const irisR2 = irisMax * irisMax;
+  const roi = M.roi, roi2 = roi * roi;
+  const theta = m * D_THETA, dx = Math.sin(theta), dz = Math.cos(theta);
+  const zoneIdx = g * NUM_ZONES + m;
+
+  // 1. Bounding box of the rays that reach the sensor ROI through the open iris
+  const isValid = r => r && r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2 && r[0] * r[0] + r[1] * r[1] <= roi2;
+  const box = scanPupilBox(M, seq, dx, dz, isValid);
+  if (!box) return false;
+  const [u0, u1, v0, v1] = box;
+
+  // 2. Mask grid (failed rays count as "far outside") and brightness score
   const maskOffset = M.maskBase + zoneIdx * MASK_N * MASK_N;
+  const nodes = new Array(MASK_N * MASK_N).fill(null);
+  const visR2 = VIS_RADIUS_MM * VIS_RADIUS_MM;
   for (let j = 0; j < MASK_N; j++) {
     for (let i = 0; i < MASK_N; i++) {
       const r = traceCPU(M, seq, 1, u0 + (u1 - u0) * i / (MASK_N - 1), v0 + (v1 - v0) * j / (MASK_N - 1), dx, 0, dz);
-      M.coefs[maskOffset + j * MASK_N + i] = r ? Math.min(r[4], MASK_RHO_CAP) : MASK_RHO_CAP;
+      let value = MASK_RHO_CAP;
+      if (r) {
+        const s2 = r[0] * r[0] + r[1] * r[1];
+        value = Math.min(Math.max(r[4], Math.sqrt(s2) / roi), MASK_RHO_CAP);
+        if (r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2 && s2 <= visR2 && r[5] > 0) {
+          nodes[j * MASK_N + i] = { x: r[0], y: r[1], tau: r[5] };
+        }
+      }
+      M.coefs[maskOffset + j * MASK_N + i] = value;
     }
   }
+  const [score, flux] = brightnessScore(nodes, box);
 
   // 3. Least-squares fits. Failed rays are skipped; escaped-but-near rays
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
@@ -324,10 +416,12 @@ function fitZone(M, g, m) {
         const px = (u0 + u1) * 0.5 + (u1 - u0) * 0.5 * qu;
         const py = (v0 + v1) * 0.5 + (v1 - v0) * 0.5 * qv;
         const r = traceCPU(M, seq, c, px, py, dx, 0, dz);
-        if (!r || r[4] > FIT_RHO_MAX) continue;
+        if (!r || r[4] > FIT_RHO_MAX || r[5] <= 0) continue;
+        if (r[0] * r[0] + r[1] * r[1] > roi2 * FIT_ROI_MARGIN * FIT_ROI_MARGIN) continue;
+        if (r[2] * r[2] + r[3] * r[3] > irisR2 * FIT_IRIS_MARGIN * FIT_IRIS_MARGIN) continue;
 
         const row = chebBasis2D(qu, qv);
-        const vals = [r[0], r[1], r[2], r[3], r[5]];
+        const vals = [r[0], r[1], r[2], r[3], Math.log(Math.max(r[5], 1e-12))];
         for (let i = 0; i < POLY_TERMS; i++) {
           for (let j = 0; j < POLY_TERMS; j++) A[i][j] += row[i] * row[j];
           for (let o = 0; o < POLY_OUTPUTS; o++) Y[i][o] += row[i] * vals[o];
@@ -353,18 +447,20 @@ function fitZone(M, g, m) {
       for (let o = 0; o < POLY_OUTPUTS; o++) {
         for (let t = 0; t < nd; t++) M.coefs[base + o * POLY_TERMS + t] = Yd[t][o];
       }
-      M.coefs[base + 105] = tauMax * 1.25;
+      M.coefs[base + 105] = Math.log(Math.max(tauMax, 1e-12) * 1.25);   // upper clamp of log(tau)
     }
   }
   if (greenSamples < 8) return false;
 
-  // [u0, u1, v0, v1] then [valid, minSensorRadius, 0, 0]
-  M.zones.set([u0, u1, v0, v1, 1, rMin === 1e9 ? 0 : rMin, 0, 0], zoneIdx * 8);
+  // [u0, u1, v0, v1] then [valid, minSensorRadius, brightness score, on-sensor flux]
+  M.zones.set([u0, u1, v0, v1, 1, rMin === 1e9 ? 0 : rMin, score, flux], zoneIdx * 8);
   return true;
 }
 
-async function fitGhostPolynomials(M, onProgress) {
+// opts.roi: sensor radius (mm) that must be covered, normally the half diagonal of the displayed image
+async function fitGhostPolynomials(M, onProgress, opts = {}) {
   const t0 = performance.now();
+  M.roi = Math.max(MIN_ROI_MM, (opts.roi || 0) * ROI_PER_IMAGE_RADIUS);
   const nGZ = M.NUM_GHOSTS * NUM_ZONES;
   const fitFloats = nGZ * 3 * FIT_DEGREES * FIT_STRIDE;
   M.zones = new Float32Array(nGZ * 8);
@@ -376,14 +472,59 @@ async function fitGhostPolynomials(M, onProgress) {
     await new Promise(r => setTimeout(r));       // keep the UI responsive
     for (let m = 0; m < NUM_ZONES; m++) fitZone(M, g, m);
   }
+  M.ranking = rankGhosts(M);
   M.fitMs = performance.now() - t0;
 }
 
-// ---- Ghost culling -------------------------------------------------------------
-// Ghosts that cannot reach the image for the current light direction (no valid
-// pupil region, or their footprint lies entirely outside the sensor) are dropped.
-// The test spans all zone pairs the jittered light can touch.
-function activeGhosts(M, L, jitterRad, sensorRadiusMm, iso) {
+// ---- Ghost brightness ranking and culling -------------------------------------
+// Score of a ghost = the highest brightness score over all light angles (fully open iris).
+// Ghosts that never reach the sensor ROI get no score and are dropped.
+function rankGhosts(M) {
+  const ranking = [];
+  for (let g = 0; g < M.NUM_GHOSTS; g++) {
+    let best = 0;
+    for (let m = 0; m < NUM_ZONES; m++) {
+      const z = (g * NUM_ZONES + m) * 8;
+      if (M.zones[z + 4]) best = Math.max(best, M.zones[z + 6]);
+    }
+    if (best > 0) ranking.push({ g, score: best });
+  }
+  ranking.sort((a, b) => b.score - a.score);
+  return ranking;
+}
+
+// Render model holding only the brightest `keepFraction` of the ghosts, brightest first.
+// The returned object shares everything lens-related with the full model M, but has its own
+// (re-indexed) ghost tables, so only those ghosts are uploaded to the GPU.
+function subsetGhosts(M, keepFraction) {
+  const ranking = M.ranking;
+  const count = ranking.length ? Math.min(ranking.length, Math.max(1, Math.ceil(keepFraction * ranking.length - 1e-9))) : 0;
+  const kept = ranking.slice(0, count);
+
+  const fitPerGhost = NUM_ZONES * 3 * FIT_DEGREES * FIT_STRIDE;
+  const maskPerGhost = NUM_ZONES * MASK_N * MASK_N;
+  const zones = new Float32Array(count * NUM_ZONES * 8);
+  const coefs = new Float32Array(count * (fitPerGhost + maskPerGhost));
+  const maskBase = count * fitPerGhost;
+  kept.forEach(({ g }, k) => {
+    zones.set(M.zones.subarray(g * NUM_ZONES * 8, (g + 1) * NUM_ZONES * 8), k * NUM_ZONES * 8);
+    coefs.set(M.coefs.subarray(g * fitPerGhost, (g + 1) * fitPerGhost), k * fitPerGhost);
+    coefs.set(M.coefs.subarray(M.maskBase + g * maskPerGhost, M.maskBase + (g + 1) * maskPerGhost), maskBase + k * maskPerGhost);
+  });
+  return Object.assign({}, M, {
+    ghosts: kept.map(({ g }) => M.ghosts[g]),
+    GHOST_STEPS: kept.map(({ g }) => M.GHOST_STEPS[g]),
+    ghostScore: kept.map(k => k.score),
+    NUM_GHOSTS: count, zones, coefs, maskBase,
+    TOTAL_GHOSTS: M.NUM_GHOSTS, FIT_GHOSTS: ranking.length,
+  });
+}
+
+// ---- Ghost culling for the current light direction -----------------------------
+// Ghosts that cannot reach the image for the current light direction (no valid pupil
+// region, footprint entirely outside the sensor, or - with minScore > 0 - too dim to be
+// visible) are dropped. The test spans all zone pairs the jittered light can touch.
+function activeGhosts(M, L, jitterRad, sensorRadiusMm, iso, minScore = 0) {
   const theta = Math.acos(Math.max(-1, Math.min(1, L[2])));
   const out = [];
   if (theta - jitterRad >= (NUM_ZONES - 1) * D_THETA) return new Uint32Array(0);
@@ -397,7 +538,10 @@ function activeGhosts(M, L, jitterRad, sensorRadiusMm, iso) {
       const z0 = (g * NUM_ZONES + m) * 8, z1 = z0 + 8;
       if (!M.zones[z0 + 4] || !M.zones[z1 + 4]) continue;
       const rMin = 0.9 * Math.min(M.zones[z0 + 5], M.zones[z1 + 5]) - 1;
-      if (rMin <= sensorRadiusMm) { out.push(g); break; }
+      if (rMin > sensorRadiusMm) continue;
+      if (iso < 0 && Math.max(M.zones[z0 + 6], M.zones[z1 + 6]) < minScore) continue;
+      out.push(g);
+      break;
     }
   }
   return new Uint32Array(out);

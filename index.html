@@ -5,8 +5,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Lens flare ghost lab</title>
-  <meta name="claude:search"
-    content="WebGPU demo of lens flare ghosts from a directional light such as the sun. Compares a ray-traced reference through a 14-surface double-Gauss lens with fitted polynomial optics. Move the camera, change polynomial degree, iris and sample count, and benchmark both methods. Looks like a graphics research test bench.">
   <style>
     :root {
       --bg: #eceae4;
@@ -65,7 +63,7 @@
     #ui {
       position: fixed;
       top: calc(env(safe-area-inset-top, 0px) + 8px);
-      left: 8px;
+      right: 8px;
       width: 264px;
       max-height: calc(100% - 16px);
       overflow-y: auto;
@@ -152,9 +150,13 @@
           <option value="1">Ground truth</option>
           <option value="2">Difference (red: method brighter)</option>
         </select></label>
-      <label>Raster<select id="raster">
-          <option value="0">Off</option>
-          <option value="1">On</option>
+      <label>Hullin raster (hardware)<select id="raster">
+          <option value="0">Off (compute)</option>
+          <option value="1" selected>On</option>
+        </select></label>
+      <label>Hullin sun disk<select id="sunmode">
+          <option value="0">Multi-pass (jitter light, re-trace)</option>
+          <option value="1" selected>Single pass (offset rays, compute raster)</option>
         </select></label>
       <div id="sl"></div>
       <label>Iris blades<select id="blades">
