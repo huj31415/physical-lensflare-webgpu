@@ -1052,7 +1052,10 @@ fn buildTri(triId: u32) -> Tri {
     t.r[3] = vec4f(rhoP, b0.w * P.e.w / triArea);
     t.r[4] = vec4f(tauP, 0.0);
     t.r[5] = vec4f(apxP, apyP.x);
-    t.r[6] = vec4f(apyP.yz, 0.0, 0.0);
+    // r6.z = 1: no clipping anywhere in the triangle (rho is linear and the iris convex, so
+    // the corners decide); the pixels then skip the rho and iris tests
+    let unclipped = max(rhoV.x, max(rhoV.y, rhoV.z)) <= 1.0 && irisOK(a0.zw) && irisOK(a1.zw) && irisOK(a2.zw);
+    t.r[6] = vec4f(apyP.yz, select(0.0, 1.0, unclipped && !sun), 0.0);
     lo = bbMin;
     hi = bbMax;
     if (sun) {
@@ -1081,6 +1084,30 @@ fn buildTri(triId: u32) -> Tri {
       var m = vec3f(0.0);
       let info = triInfo(r2, base, vertsPerSide, gridN, ci, cj, triIdx);
       let boundary = (info & 8u) != 0u;
+      if (boundary) {
+        // A boundary triangle small compared with its blur, unclipped for every sun offset:
+        // its translated image is close to the blur ellipse itself. Draw it as a soft splat
+        // (no per-pixel clipping, so it can use the lattice) carrying the triangle's energy.
+        let cen = (q0 + q1 + q2) / 3.0;
+        let rad = sqrt(max(dot(q0 - cen, q0 - cen), max(dot(q1 - cen, q1 - cen), dot(q2 - cen, q2 - cen))));
+        var clear = rad <= SUN_LOD_K * minAxis(vec4f(c1, c2)) && max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0;
+        let aps = array<vec2f, 3>(a0.zw, a1.zw, a2.zw);
+        for (var k = 0u; k < 3u && clear; k++) {
+          let g = irisSdf(aps[k]);
+          clear = g.x >= length(g.y * apUx + g.z * apUy);
+        }
+        if (clear) {
+          var sp: Tri;
+          sp.ok = false;
+          sp.r[2].z = f32(channel);
+          sp.r[3] = vec4f(-1.0e9, 0.0, 0.0, 0.0);
+          if (pointRecord(&sp, cen, dot(tauV, vec3f(1.0 / 3.0)) * b0.w * P.e.w, c1, c2, 2.0 * rad)) {
+            setTiles(&sp);
+            sp.ok = true;
+          }
+          return sp;
+        }
+      }
       if (boundary) {
         m = mAll;
       } else {
@@ -1116,6 +1143,15 @@ fn buildTri(triId: u32) -> Tri {
       t.r[10] = vec4f(tauV, 0.0);
       // boundary triangles have no sharp edge: smooth at the scale of the blur's minor axis
       t.r[11] = vec4f(0.0, 0.0, m.z, select(0.0, minAxis(vec4f(c1, c2)), boundary));
+      // r6.w = 1: no clipping for any sun offset anywhere in the triangle (rho and the iris
+      // distance are linear in u at each corner); the pixels then skip the clip constraints
+      var clipFree = max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0;
+      let apc = array<vec2f, 3>(a0.zw, a1.zw, a2.zw);
+      for (var k = 0u; k < 3u && clipFree; k++) {
+        let g = irisSdf(apc[k]);
+        clipFree = g.x >= length(g.y * apUx + g.z * apUy);
+      }
+      t.r[6].w = select(0.0, 1.0, clipFree);
       // every corner (hence the whole triangle) is outside the lens for every sun offset
       if (min(rhoV.x, min(rhoV.y, rhoV.z)) - length(rhoU) > 1.0) {
         return t;
@@ -1374,8 +1410,11 @@ fn clipPolygon(poly: ptr<function, array<vec2f, 12>>, count: ptr<function, u32>,
 // Fraction of the sun disk for which the pixel is covered and passes the clipping. Every
 // blurred constraint is a half-plane n . u <= d; those that are always (|d| >= |n|) satisfied
 // are dropped, a violated one gives 0. One active constraint: closed form; more: the square
-// around the disk clipped by them, intersected exactly with the disk.
-fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, apUy: vec2f) -> f32 {
+// around the disk clipped by them, intersected exactly with the disk. A translated triangle
+// (all three edges blurred) covers the sun offsets of the triangle {Wj_i . u <= w_i}: its
+// vertices are known, so it starts from that triangle instead (no clipping without clip
+// constraints).
+fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, apUy: vec2f, translated: bool, clipFree: bool) -> f32 {
   var cn: array<vec2f, 5>;
   var cd: array<f32, 5>;
   var na = 0u;
@@ -1387,25 +1426,28 @@ fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, ap
       na++;
     }
   }
-  let rl = length(r8.xy);
-  if (1.0 - rho <= -rl) {
-    return 0.0;
-  }
-  if (1.0 - rho < rl) {
-    cn[na] = r8.xy;
-    cd[na] = 1.0 - rho;
-    na++;
-  }
-  let g = irisSdf(ap);
-  let irisN = -(g.y * r8.zw + g.z * apUy);
-  let il = length(irisN);
-  if (g.x <= -il) {
-    return 0.0;
-  }
-  if (g.x < il) {
-    cn[na] = irisN;
-    cd[na] = g.x;
-    na++;
+  let ne = na;
+  if (!clipFree) {
+    let rl = length(r8.xy);
+    if (1.0 - rho <= -rl) {
+      return 0.0;
+    }
+    if (1.0 - rho < rl) {
+      cn[na] = r8.xy;
+      cd[na] = 1.0 - rho;
+      na++;
+    }
+    let g = irisSdf(ap);
+    let irisN = -(g.y * r8.zw + g.z * apUy);
+    let il = length(irisN);
+    if (g.x <= -il) {
+      return 0.0;
+    }
+    if (g.x < il) {
+      cn[na] = irisN;
+      cd[na] = g.x;
+      na++;
+    }
   }
   if (na == 0u) {
     return 1.0;
@@ -1414,12 +1456,29 @@ fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, ap
     return diskFraction(cd[0], cn[0]);
   }
   var poly: array<vec2f, 12>;
-  poly[0] = vec2f(-1.0, -1.0);
-  poly[1] = vec2f(1.0, -1.0);
-  poly[2] = vec2f(1.0, 1.0);
-  poly[3] = vec2f(-1.0, 1.0);
   var n = 4u;
-  for (var k = 0u; k < na; k++) {
+  var k0 = 0u;
+  let det = Ws[1].x * Ws[2].y - Ws[1].y * Ws[2].x;
+  if (translated && ne >= 2u && abs(det) > 1.0e-8) {
+    let v0 = vec2f(w.y * Ws[2].y - w.z * Ws[1].y, Ws[1].x * w.z - Ws[2].x * w.y) / det;
+    let v1 = vec2f(w.z * Ws[0].y - w.x * Ws[2].y, Ws[2].x * w.x - Ws[0].x * w.z) / det;
+    let v2 = vec2f(w.x * Ws[1].y - w.y * Ws[0].y, Ws[0].x * w.y - Ws[1].x * w.x) / det;
+    if (na == ne) {
+      let a = diskEdgeArea(v0, v1) + diskEdgeArea(v1, v2) + diskEdgeArea(v2, v0);
+      return clamp(abs(a) * 0.318309886, 0.0, 1.0);
+    }
+    poly[0] = v0;
+    poly[1] = v1;
+    poly[2] = v2;
+    n = 3u;
+    k0 = ne;
+  } else {
+    poly[0] = vec2f(-1.0, -1.0);
+    poly[1] = vec2f(1.0, -1.0);
+    poly[2] = vec2f(1.0, 1.0);
+    poly[3] = vec2f(-1.0, 1.0);
+  }
+  for (var k = k0; k < na; k++) {
     clipPolygon(&poly, &n, cn[k], cd[k]);
   }
   var area = 0.0;
@@ -1483,20 +1542,24 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
   let w1 = dot(vec3f(r1.w, r2.xy), ph);
   let w2 = 1.0 - w0 - w1;
   let r3 = sTri[o + 3u];
-  let r4 = sTri[o + 4u];
-  let r5 = sTri[o + 5u];
-  let r6 = sTri[o + 6u];
-  let rho = dot(r3.xyz, ph);
-  let ap = vec2f(dot(r5.xyz, ph), dot(vec3f(r5.w, r6.xy), ph));
-  let density = max(dot(r4.xyz, ph), 0.0) * r3.w;
-
   if (!sun) {
-    if (min(w0, min(w1, w2)) < 0.0 || rho > 1.0 || !irisOK(ap)) {
+    if (min(w0, min(w1, w2)) < 0.0) {
+      return 0.0;
+    }
+    let r4 = sTri[o + 4u];
+    let density = max(dot(r4.xyz, ph), 0.0) * r3.w;
+    let r6 = sTri[o + 6u];
+    if (r6.z > 0.5) {
+      return density;
+    }
+    let r5 = sTri[o + 5u];
+    let rho = dot(r3.xyz, ph);
+    let ap = vec2f(dot(r5.xyz, ph), dot(vec3f(r5.w, r6.xy), ph));
+    if (rho > 1.0 || !irisOK(ap)) {
       return 0.0;
     }
     return density;
   }
-
   // shared edges are sharp, outer ones are pushed out by m (their reach over the sun disk)
   let r9 = sTri[o + 9u];
   let w = vec3f(w0, w1, w2);
@@ -1504,12 +1567,25 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
   if (any(w + m < vec3f(0.0))) {
     return 0.0;
   }
+  let r6 = sTri[o + 6u];
+  let clipFree = r6.w > 0.5;
+  if (clipFree && all(m == vec3f(0.0))) {
+    // sharp, unclipped: the plain density
+    return max(dot(sTri[o + 4u].xyz, ph), 0.0) * r3.w;
+  }
+  var rho = 0.0;
+  var ap = vec2f(0.0);
+  if (!clipFree) {
+    let r5 = sTri[o + 5u];
+    rho = dot(r3.xyz, ph);
+    ap = vec2f(dot(r5.xyz, ph), dot(vec3f(r5.w, r6.xy), ph));
+  }
   // density at the pixel clamped into the triangle (no extrapolation beyond blurred edges)
   let wc = max(w, vec3f(0.0));
   let tauIn = dot(wc, sTri[o + 10u].xyz) / max(wc.x + wc.y + wc.z, 1.0e-6);
   let r7 = sTri[o + 7u];
   let r8 = sTri[o + 8u];
-  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, r7, rho, ap, r8, r9.xy);
+  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, r7, rho, ap, r8, r9.xy, sTri[o + 11u].w > 0.0, clipFree);
 }
 
 // ---- Whole-tile fast path ------------------------------------------------------------
@@ -1595,12 +1671,32 @@ var<workgroup> sTri: array<vec4f, 768>;   // GATHER_BATCH * TRI_VEC4
 var<workgroup> sRange: vec2u;
 var<workgroup> sPlane: array<atomic<u32>, 9>;   // f32 bits; per channel: value at the tile centre, d/dx, d/dy
 // Smooth splats (soft rim >= LATTICE_MIN_RIM pixels) and blurred boundary triangles (blur
-// semi-axes >= LATTICE_MIN_BLUR pixels) are evaluated by 25 threads on a 5 x 5
-// lattice (spacing TILE / 4) and interpolated bilinearly by the pixels.
+// semi-axes >= LATTICE_MIN_BLUR pixels) are evaluated on a 5 x 5 lattice (spacing TILE / 4)
+// and interpolated bilinearly by the pixels. The batch's smooth primitives are dealt out to
+// the warps (25 lanes each), whose sums meet in sLatA.
 const LATTICE_MIN_RIM = 8.0;
 const LATTICE_MIN_BLUR = 2.0;   // boundary triangles: smallest blur semi-axis, pixels
-var<workgroup> sCoarse: array<vec4f, 64>;        // bounding box of the batch's lattice splats (empty otherwise)
 var<workgroup> sLat: array<vec4f, 25>;
+var<workgroup> sCoarseN: atomic<u32>;
+var<workgroup> sCoarseIdx: array<u32, 64>;
+// Per-batch lists of the primitives each band of rows (one warp: BAND_THREADS pixels) must
+// evaluate, so a warp only walks the primitives that reach its rows
+const BAND_THREADS = 32u;
+const NUM_BANDS = TILE * TILE / BAND_THREADS;
+var<workgroup> sBandN: array<atomic<u32>, NUM_BANDS>;
+var<workgroup> sBand: array<u32, NUM_BANDS * GATHER_BATCH>;
+var<workgroup> sLatA: array<atomic<u32>, 75>;   // lattice sums (f32 bits), 25 points x 3 channels
+
+fn latAdd(i: u32, v: f32) {
+  var old = atomicLoad(&sLatA[i]);
+  loop {
+    let r = atomicCompareExchangeWeak(&sLatA[i], old, bitcast<u32>(bitcast<f32>(old) + v));
+    if (r.exchanged) {
+      break;
+    }
+    old = r.old_value;
+  }
+}
 
 // float add on workgroup memory (compare-exchange; contention is one add per primitive)
 fn planeAdd(i: u32, v: f32) {
@@ -1627,6 +1723,9 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
   if (li < 9u) {
     atomicStore(&sPlane[li], 0u);
   }
+  for (var i = li; i < 75u; i += TILE * TILE) {
+    atomicStore(&sLatA[i], 0u);
+  }
   let range = workgroupUniformLoad(&sRange);
   let tileLo = vec2f(wid.xy * TILE);
   let tileHi = tileLo + vec2f(f32(TILE));
@@ -1638,27 +1737,31 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
 
   var col = vec3f(0.0);
   var lat = vec3f(0.0);
+  let band = li / BAND_THREADS;
+  let lane = li % BAND_THREADS;
+  let EMPTY = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);
+  // without sun blur only the first 7 vec4f of a record are used
+  let recLen = select(7u, TRI_VEC4, P.g.z > 0.5);
   for (var b = range.x; b < range.y; b += GATHER_BATCH) {
-    if (li < GATHER_BATCH && b + li < range.y) {
-      let p = tileList[b + li];
-      for (var k = 0u; k < TRI_VEC4; k++) {
-        sTri[li * TRI_VEC4 + k] = prims[p * TRI_VEC4 + k];
-      }
+    let n = min(GATHER_BATCH, range.y - b);
+    if (li < NUM_BANDS) {
+      atomicStore(&sBandN[li], 0u);
+    }
+    if (li == 0u) {
+      atomicStore(&sCoarseN, 0u);
+    }
+    // the whole workgroup copies the batch (coalesced)
+    for (var e = li; e < n * recLen; e += TILE * TILE) {
+      let k = e / recLen;
+      let c = e - k * recLen;
+      sTri[k * TRI_VEC4 + c] = prims[tileList[b + k] * TRI_VEC4 + c];
+    }
+    workgroupBarrier();
+    if (li < n) {
+      let r2 = sTri[li * TRI_VEC4 + 2u];
       // pixel centres span [lo + 0.5, hi - 0.5]
       let tp = tilePlane(li * TRI_VEC4, tileLo + vec2f(0.5), tileHi - vec2f(0.5));
-      sCoarse[li] = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);
-      let r2 = sTri[li * TRI_VEC4 + 2u];
-      let smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
-      let smoothTri = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 11u].w >= LATTICE_MIN_BLUR;
-      let dbg = u32(P.h.w);
-      let isB = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 11u].w > 0.0;
-      let isP = r2.w > 0.5 && sTri[li * TRI_VEC4 + 3u].x > -1.0e8;
-      let isT = r2.w < 0.5 && r2.w > -0.5 && !isB;
-      if (((dbg & 1u) != 0u && isB) || ((dbg & 2u) != 0u && isP) || ((dbg & 4u) != 0u && isT)) { sTri[li * TRI_VEC4] = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9); }
-      if (tp.x < 0.0 && (smoothSplat || smoothTri)) {
-        sCoarse[li] = sTri[li * TRI_VEC4];
-        sTri[li * TRI_VEC4] = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);   // pixels skip it
-      }
+      var perPixel = true;
       if (tp.x >= 0.0) {
         let ch = u32(tp.x) * 3u;
         planeAdd(ch, tp.y);
@@ -1666,15 +1769,39 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
           planeAdd(ch + 1u, tp.z);
           planeAdd(ch + 2u, tp.w);
         }
-        sTri[li * TRI_VEC4] = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);   // pixels skip it
+        perPixel = false;
+      } else if (P.g.z > 0.5) {
+        let smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
+        let smoothTri = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 11u].w >= LATTICE_MIN_BLUR;
+        if (smoothSplat || smoothTri) {
+          sCoarseIdx[atomicAdd(&sCoarseN, 1u)] = li;
+          perPixel = false;
+        }
+      }
+      if (perPixel) {
+        // list it for every band of rows (one warp each) whose pixel centres its box spans
+        let bb = sTri[li * TRI_VEC4];
+        let x0 = max(ceil(bb.x - tileLo.x - 0.5), 0.0);
+        let x1 = min(floor(bb.z - tileLo.x - 0.5), f32(TILE - 1u));
+        let y0 = max(ceil(bb.y - tileLo.y - 0.5), 0.0);
+        let y1 = min(floor(bb.w - tileLo.y - 0.5), f32(TILE - 1u));
+        if (x0 <= x1 && y0 <= y1) {
+          let rowsPerBand = BAND_THREADS / TILE;
+          for (var bd = u32(y0) / rowsPerBand; bd <= u32(y1) / rowsPerBand; bd++) {
+            let slot = atomicAdd(&sBandN[bd], 1u);
+            sBand[bd * GATHER_BATCH + slot] = li;
+          }
+        }
       }
     }
     workgroupBarrier();
-    let n = min(GATHER_BATCH, range.y - b);
-    if (li < 25u) {
-      let lp = tileLo + vec2f(f32(li % 5u), f32(li / 5u)) * (f32(TILE) * 0.25);
-      for (var k = 0u; k < n; k++) {
-        let bb = sCoarse[k];
+    // smooth primitives: each warp takes every NUM_BANDS-th, its first 25 lanes the lattice
+    if (lane < 25u && P.g.z > 0.5) {
+      let lp = tileLo + vec2f(f32(lane % 5u), f32(lane / 5u)) * (f32(TILE) * 0.25);
+      let cnt = atomicLoad(&sCoarseN);
+      for (var i = band; i < cnt; i += NUM_BANDS) {
+        let k = sCoarseIdx[i];
+        let bb = sTri[k * TRI_VEC4];
         if (lp.x < bb.x || lp.y < bb.y || lp.x > bb.z || lp.y > bb.w) {
           continue;
         }
@@ -1683,7 +1810,9 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
       }
     }
     if (inside) {
-      for (var k = 0u; k < n; k++) {
+      let cnt = atomicLoad(&sBandN[band]);
+      for (var i = 0u; i < cnt; i++) {
+        let k = sBand[band * GATHER_BATCH + i];
         let bb = sTri[k * TRI_VEC4];
         if (p.x < bb.x || p.y < bb.y || p.x > bb.z || p.y > bb.w) {
           continue;
@@ -1695,8 +1824,16 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     workgroupBarrier();
   }
 
+  if (lane < 25u && P.g.z > 0.5) {
+    for (var c = 0u; c < 3u; c++) {
+      if (lat[c] != 0.0) {
+        latAdd(lane * 3u + c, lat[c]);
+      }
+    }
+  }
+  workgroupBarrier();
   if (li < 25u) {
-    sLat[li] = vec4f(lat, 0.0);
+    sLat[li] = vec4f(bitcast<f32>(atomicLoad(&sLatA[li * 3u])), bitcast<f32>(atomicLoad(&sLatA[li * 3u + 1u])), bitcast<f32>(atomicLoad(&sLatA[li * 3u + 2u])), 0.0);
   }
   workgroupBarrier();
   let lq = (p - tileLo) / (f32(TILE) * 0.25);
