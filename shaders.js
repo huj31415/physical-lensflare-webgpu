@@ -565,6 +565,7 @@ const GATHER_BATCH = 64u;
 const TRI_VEC4 = 12u;
 const SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
 const SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
+const SPLAT_RIM = 1.5;     // splat soft-rim width, in point spacings (along the blur's minor axis)
 
 @group(0) @binding(9)  var<storage, read_write> tileCount: array<atomic<u32>>; // [0,T): triangles per tile, [T,2T): fill cursors
 @group(0) @binding(10) var<storage, read_write> tileOffset: array<u32>;        // exclusive prefix sum of the counts (T+1 entries)
@@ -607,6 +608,15 @@ fn attrPlane(v: vec3f, e0: vec3f, e1: vec3f) -> vec3f {
   return v.x * e0 + v.y * e1 + v.z * e2;
 }
 
+// Soft rim of a splat: 1 inside, 0 outside, a smooth step of width ew (in |u|) across the
+// ellipse edge. Overlapping splats on the (warped) grid sum flat: a smooth step's ripple on a
+// lattice is small for any width beyond the spacing, a linear ramp's is not (it is flat only
+// when its width is a whole number of spacings).
+fn rimProfile(d: f32, ew: f32) -> f32 {
+  let t = clamp((1.0 - d) / ew + 0.5, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
 // Ellipse c + J u (|u| <= 1, J columns c1, c2 in pixels) as a point-splat record
 fn pointRecord(t: ptr<function, Tri>, c: vec2f, energy: f32, c1: vec2f, c2: vec2f, spacing: f32) -> bool {
   let detJ = c1.x * c2.y - c1.y * c2.x;
@@ -615,17 +625,24 @@ fn pointRecord(t: ptr<function, Tri>, c: vec2f, energy: f32, c1: vec2f, c2: vec2
   var ew = 1.0;
   if (P.g.z > 0.5 && ell >= 1.0) {
     (*t).r[4] = vec4f(c2.y, -c2.x, -c1.y, c1.x) / detJ;
-    // soften the rim over the point spacing so overlapping splats blend without ripples
-    ew = min(max(spacing, 1.0) / sqrt(abs(detJ)), 1.0);
+    // soften the rim over the point spacing (in every direction, so along the minor axis)
+    // so overlapping splats blend without ripples
+    ew = min(SPLAT_RIM * max(spacing, 1.0) / max(minAxis(vec4f(c1, c2)), 1.0e-3), 2.0);
     ext = vec2f(length(vec2f(c1.x, c2.x)), length(vec2f(c1.y, c2.y))) * (1.0 + 0.5 * ew);
   } else {
     ell = 0.0;
   }
-  // the soft rim (linear ramp over [1 - ew/2, 1 + ew/2] in |u|) integrates to more than the
+  // the soft rim (smooth step over [1 - ew/2, 1 + ew/2] in |u|) integrates to more than the
   // disk; normalise so the splat carries exactly its energy
   let ra = 1.0 - 0.5 * ew;
   let rb = 1.0 + 0.5 * ew;
-  let rimArea = ra * ra + (2.0 / ew) * (rb * (rb * rb - ra * ra) * 0.5 - (rb * rb * rb - ra * ra * ra) / 3.0);
+  let r0 = max(ra, 0.0);
+  var rimArea = r0 * r0;   // in units of the unit disk: integral of profile(r) 2 r dr
+  let dr = (rb - r0) / 16.0;
+  for (var k = 0u; k < 16u; k++) {
+    let r = r0 + (f32(k) + 0.5) * dr;
+    rimArea += rimProfile(r, ew) * 2.0 * r * dr;
+  }
   (*t).r[1] = vec4f(c, energy / select(1.0, rimArea, ell > 0.0), ell);
   // r2.x: width of the soft rim in pixels (smooth splats are evaluated on a coarse lattice)
   (*t).r[2] = vec4f(select(0.0, ew * minAxis(vec4f(c1, c2)), ell > 0.0), 0.0, (*t).r[2].z, 1.0);
@@ -1523,7 +1540,7 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
     let Ji = sTri[o + 4u];
     let d = p - r1.xy;
     let u = vec2f(dot(Ji.xy, d), dot(Ji.zw, d));
-    let rim = clamp((1.0 - length(u)) / r3.w + 0.5, 0.0, 1.0);
+    let rim = rimProfile(length(u), r3.w);
     if (rim <= 0.0) {
       return 0.0;
     }
