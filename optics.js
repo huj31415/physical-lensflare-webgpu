@@ -80,7 +80,7 @@ function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
   let scale = 1;
   const rows = [];
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.split('//')[0].trim();
+    const line = rawLine.split('//')[0].split('#')[0].trim();
     if (!line) continue;
     if (line.startsWith('#')) {
       const directive = line.match(/^#!\s*scale\s+([-+\d.eE]+)/i);

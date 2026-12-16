@@ -44,7 +44,7 @@ function flareRasterConfig(M, s) {
   ];
   const passes = [
     ['cull', 'FLARE_PASS_CULL', [1, 1], 'pick the visible ghosts, clear the tile counters'],
-    ['vertices', 'FLARE_PASS_GV', flareWg64(G * 3 * (N + 1) ** 2), 'grid vertices from the polynomial fit'],
+    ['vertices', 'FLARE_PASS_GV', flareWg64(G * 3 * (N + 1) ** 2), 'grid vertices: polynomial fit, or traced with FLARE_TRACED'],
   ];
   if (sun) {
     for (let l = 1; l <= flareNumLevels(N); l++) {
@@ -58,7 +58,7 @@ function flareRasterConfig(M, s) {
     ['bin fill', 'FLARE_PASS_BINFILL', flareWg64(Math.min(numTris, primCap)), 'tile lists'],
     ['gather', 'FLARE_PASS_GATHER', [Math.ceil(maxW / GATHER_TILE), Math.ceil(maxH / GATHER_TILE)], 'one workgroup per 16 x 16 tile writes the flare image'],
   );
-  return { N, G, sunMode, sun, maxW, maxH, maxTiles, numTris, primCap, tileListCap, ctlList, ctlTC, ctlTO, buffers, passes, s };
+  return { N, G, sunMode, sun, traced: !!s.traced, maxW, maxH, maxTiles, numTris, primCap, tileListCap, ctlList, ctlTC, ctlTO, buffers, passes, s };
 }
 
 function flareRasterGlsl(M, cfg) {
@@ -92,8 +92,12 @@ function flareRasterGlsl(M, cfg) {
 #define FLARE_CTL_LIST ${cfg.ctlList}u
 #define FLARE_CTL_TC ${cfg.ctlTC}u
 #define FLARE_CTL_TO ${cfg.ctlTO}u
+#define FLARE_COAT_MODE ${M.coatMode | 0}            // coating model the fit was made with (1 = thin film, 0 = flat factor)
 
 // ---- Free to change
+// Grid vertices: 0 = from the polynomial fit (fast), 1 = exact trace through the lens surfaces
+// (the lab's "sparse grid (traced)" method: no fit error, costlier; needs the f32 data texture)
+#define FLARE_TRACED ${cfg.traced ? 1 : 0}
 #define FLARE_SUN_SCALE ${glslFloat(s.sunScale)}       // sun angular size multiplier
 #define FLARE_IRIS_RADIUS ${glslFloat(s.irisRadius)}     // mm (at most FLARE_IRIS_MAX_RADIUS)
 #define FLARE_BLADES ${glslFloat(s.blades)}          // iris blades (< 3 = circular)
@@ -105,6 +109,10 @@ ${bufDefs}
 #endif
 
 #include "/lib/flare/flare_data.glsl"
+
+#if FLARE_TRACED && FLARE_TEXTURE_F16
+#error "FLARE_TRACED needs the f32 data texture (lens positions and indices lose too much precision in f16)"
+#endif
 
 layout(std430, binding = FLARE_SSBO_CTL) buffer FlareCtlBuffer { uint ctl[]; };
 layout(std430, binding = FLARE_SSBO_VERTS) buffer FlareVertBuffer { vec4 verts[]; };
@@ -832,11 +840,163 @@ void main() {
 #ifdef FLARE_PASS_GV
 // One thread per (ghost slot, channel, grid vertex)
 layout(local_size_x = 64) in;
+
+#if FLARE_TRACED
+// ---- Exact sequential trace through one ghost's reflect / refract sequence -----------------
+shared vec4 sLens[FLARE_NUM_SURFACES * 2];   // per surface: [z, radius, semi-aperture, is iris], [n R, n G, n B, coating lambda0]
+
+const float COAT = ${glslFloat(COAT_FLAT)};             // flat coating factor (coating mode 0)
+const float COAT_MIN_INDEX = ${glslFloat(COAT_MIN_INDEX)};
+
+// Single-layer thin-film reflectance (Hullin 2011 supplement)
+float coatedReflectance(float cos0, float lambdaNm, float d1, float n0, float n1, float n2) {
+  float sin0 = sqrt(max(0.0, 1.0 - cos0 * cos0));
+  float s1 = sin0 * n0 / n1;
+  float s2 = sin0 * n0 / n2;
+  if (s1 >= 0.9999 || s2 >= 0.9999) {
+    return 1.0;
+  }
+  float cos1 = sqrt(1.0 - s1 * s1);
+  float cos2 = sqrt(1.0 - s2 * s2);
+  float rs01 = (n0 * cos0 - n1 * cos1) / (n0 * cos0 + n1 * cos1);
+  float rp01 = (n1 * cos0 - n0 * cos1) / (n1 * cos0 + n0 * cos1);
+  float ts01 = 2.0 * n0 * cos0 / (n0 * cos0 + n1 * cos1);
+  float tp01 = 2.0 * n0 * cos0 / (n1 * cos0 + n0 * cos1);
+  float rs12 = (n1 * cos1 - n2 * cos2) / (n1 * cos1 + n2 * cos2);
+  float rp12 = (n2 * cos1 - n1 * cos2) / (n2 * cos1 + n1 * cos2);
+  float ris = ts01 * ts01 * rs12;
+  float rip = tp01 * tp01 * rp12;
+  float dy = d1 * n1;
+  float dx = (s1 / cos1) * dy;
+  float delay = sqrt(dx * dx + dy * dy);
+  float phase = 12.5663706 / lambdaNm * (delay - dx * sin0);
+  float c = cos(phase);
+  float outS = rs01 * rs01 + ris * ris + 2.0 * rs01 * ris * c;
+  float outP = rp01 * rp01 + rip * rip + 2.0 * rp01 * rip * c;
+  return clamp(0.5 * (outS + outP), 0.0, 1.0);
+}
+
+// Same outputs as polyTrace: sensor and iris-plane positions (mm), rho (max squared normalised
+// radius over the elements, <= 1 = passes) and tau (reflected / transmitted fraction)
+TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
+  TraceResult res = TraceResult(false, vec2(0.0), vec2(0.0), 0.0, 0.0);
+  vec3 o = vec3(originXY, 0.0);
+  vec3 d = dir0;
+  float tau = 1.0;
+  float rho = 0.0;
+  vec2 aperturePos = vec2(0.0);
+  int stepCount = flareStep(int(ghostIdx), 0);
+  bool thinFilm = FLARE_COAT_MODE > 0;
+  float lambdaNm = 650.0 - 100.0 * float(channel);
+
+  for (int i = 1; i <= stepCount; i++) {
+    uint stepBits = uint(flareStep(int(ghostIdx), i));   // ('packed' is reserved in GLSL)
+    uint elemIdx = stepBits & 255u;
+    uint mode = stepBits >> 8u;   // bit 0: reverse direction, bit 1: reflect (1) vs refract (0)
+    vec4 elemGeo = sLens[elemIdx * 2u];
+    vec4 elemIOR = sLens[elemIdx * 2u + 1u];
+
+    // flat aperture stop
+    if (elemGeo.w > 0.5) {
+      o += (elemGeo.x - o.z) / d.z * d;
+      aperturePos = o.xy;
+      continue;
+    }
+
+    // spherical surface: fixed-order intersection (t may be negative)
+    float radius = elemGeo.y;
+    vec3 center = vec3(0.0, 0.0, elemGeo.x + radius);
+    vec3 oc = o - center;
+    float B = dot(oc, d);
+    float C = dot(oc, oc) - radius * radius;
+    float disc = B * B - C;
+    if (disc < 0.0) {
+      return res;
+    }
+    o += (-B - sign(radius) * sign(d.z) * sqrt(disc)) * d;
+    vec3 normal = normalize(o - center);
+    if (dot(normal, d) > 0.0) {
+      normal = -normal;
+    }
+    rho = max(rho, dot(o.xy, o.xy) / (elemGeo.z * elemGeo.z));
+
+    // index before / after the surface along the original travel direction
+    float nBefore = 1.0;
+    float nBeforeG = 1.0;
+    if (elemIdx > 0u) {
+      vec4 prevIOR = sLens[(elemIdx - 1u) * 2u + 1u];
+      nBefore = prevIOR[channel];
+      nBeforeG = prevIOR.y;
+    }
+    float nAfter = elemIOR[channel];
+    float n1 = nBefore;
+    float n2 = nAfter;
+    if ((mode & 1u) == 1u) {
+      n1 = nAfter;
+      n2 = nBefore;
+    }
+
+    float eta = n1 / n2;
+    float cosI = -dot(normal, d);
+    float sin2T = eta * eta * (1.0 - cosI * cosI);
+    float fresnelR = 1.0;
+    float cosT = 0.0;
+    if (sin2T < 1.0) {
+      cosT = sqrt(1.0 - sin2T);
+      float rs = (n1 * cosI - n2 * cosT) / (n1 * cosI + n2 * cosT);
+      float rp = (n1 * cosT - n2 * cosI) / (n1 * cosT + n2 * cosI);
+      fresnelR = 0.5 * (rs * rs + rp * rp) * COAT;
+    }
+
+    if ((mode & 2u) != 0u) {
+      float refl = fresnelR;
+      if (thinFilm) {
+        float nCoat = max(sqrt(nBeforeG * elemIOR.y), COAT_MIN_INDEX);
+        refl = coatedReflectance(cosI, lambdaNm, elemIOR.w / (4.0 * nCoat), n1, nCoat, n2);
+      }
+      tau *= refl;
+      d = d + 2.0 * cosI * normal;
+    } else {
+      // refraction (abort on total internal reflection)
+      if (sin2T >= 1.0) {
+        return res;
+      }
+      if (!thinFilm) {
+        tau *= 1.0 - fresnelR;
+      }
+      d = eta * d + (eta * cosI - cosT) * normal;
+    }
+  }
+
+  vec3 hit = o + (FLARE_Z_SENSOR - o.z) / d.z * d;
+  res.ok = true;
+  res.s = hit.xy;
+  res.a = aperturePos;
+  res.rho = rho;
+  res.tau = tau;
+  return res;
+}
+
+TraceResult gridSample(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
+  return trace(ghostIdx, channel, origin, L);
+}
+#else
+TraceResult gridSample(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
+  return polyTrace(ghostIdx, channel, origin, L);
+}
+#endif
+
 void main() {
   flareSetup();
   if (!screenOK()) {
     return;
   }
+#if FLARE_TRACED
+  for (uint i = gl_LocalInvocationIndex; i < uint(FLARE_NUM_SURFACES * 2); i += 64u) {
+    sLens[i] = flareTexel((FLARE_OFS_LENS >> 2) + int(i));
+  }
+  WG_BARRIER
+#endif
   uint gridN = FLARE_GRID;
   uint vertsPerSide = gridN + 1u;
   uint vertsPerGrid = vertsPerSide * vertsPerSide;
@@ -862,7 +1022,7 @@ void main() {
   vec2 p = vec2(mix(bb.x, bb.y, float(vIdx % vertsPerSide) / float(gridN)),
                 mix(bb.z, bb.w, float(vIdx / vertsPerSide) / float(gridN)));
   vec2 origin = flareRot(p, zi.cosPhi, zi.sinPhi);
-  TraceResult res = polyTrace(ghostIdx, channel, origin, L);
+  TraceResult res = gridSample(ghostIdx, channel, origin, L);
   if (!res.ok) {
     return;
   }
@@ -880,8 +1040,8 @@ void main() {
   // derivatives from two evaluations one sun radius away along orthogonal tangents
   vec3 T1 = diskFrameT1(L);
   vec3 T2 = cross(L, T1);
-  TraceResult t1 = polyTrace(ghostIdx, channel, origin, normalize(L + T1 * fSunR));
-  TraceResult t2 = polyTrace(ghostIdx, channel, origin, normalize(L + T2 * fSunR));
+  TraceResult t1 = gridSample(ghostIdx, channel, origin, normalize(L + T1 * fSunR));
+  TraceResult t2 = gridSample(ghostIdx, channel, origin, normalize(L + T2 * fSunR));
   vec4 ds = vec4(0.0);
   vec4 da = vec4(0.0);
   vec4 dr = vec4(0.0);
@@ -1637,7 +1797,10 @@ Using the result
   flareSetup) by a visibility factor, e.g. from the depth buffer at the sun's position.
 
 Settings (lib/flare/flare_raster.glsl)
-  Free to change: FLARE_SUN_SCALE, FLARE_IRIS_RADIUS (<= ${+M.LENS[M.IRIS_IDX][3].toFixed(3)} mm), FLARE_BLADES,
+  Grid vertices: FLARE_TRACED = 0 evaluates the polynomial fit, 1 traces every vertex through
+  the lens surfaces (the lab's traced sparse grid: no fit error, slower vertex pass; needs the
+  f32 data texture). Both feed the same rasterizer.
+  Free to change: FLARE_TRACED, FLARE_SUN_SCALE, FLARE_IRIS_RADIUS (<= ${+M.LENS[M.IRIS_IDX][3].toFixed(3)} mm), FLARE_BLADES,
   FLARE_INTENSITY, FLARE_VIS_LEVEL, FLARE_SSBO_* (with the bufferObject indices), FLARE_IMAGE.
   Grid size, sun blur mode, screen limit and buffer sizes are fixed by the export (they set
   the dispatch sizes in the .csh files): export again from the lab to change them.

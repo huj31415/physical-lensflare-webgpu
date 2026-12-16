@@ -163,6 +163,7 @@ function flareGlsl(name, precision, width, height, offsets, c, binName) {
 
 #define FLARE_TEX_WIDTH ${width}
 #define FLARE_TEX_HEIGHT ${height}
+#define FLARE_TEXTURE_F16 ${precision === 'f16' ? 1 : 0}
 #define FLARE_NUM_GHOSTS ${c.NUM_GHOSTS}
 #define FLARE_NUM_ZONES ${c.NUM_ZONES}
 #define FLARE_D_THETA ${glslFloat(c.D_THETA)}

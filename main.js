@@ -541,6 +541,8 @@ $('lensFile').onchange = async e => {
 const exportSettings = () => ({
   grid: getVal('grid'), sunMode: getVal('sunmode'), sunScale: getVal('sun'),
   irisRadius: getVal('iris'), blades: getVal('blades'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
+  // traced grid vertices (method 2) need lens data at full precision
+  traced: getVal('method') === 2 && $('exportPrec').value === 'f32',
 });
 $('exportFit').onclick = () => {
   if (!M) return;
