@@ -66,6 +66,58 @@ function lensLabel(text, index) {
   return `${index + 1}. ${title}${scaled ? ` (scaled to ${scaled[1]} mm)` : ''}`;
 }
 
+// ---- Lens prescription in ".fx" form ---------------------------------------
+// One surface per row: radius  thickness  material  [index  vno]  semi-aperture  [ry]
+// "air" rows and the "IRIS" (aperture stop) row have no index / Abbe number. Material names
+// and Abbe numbers are ignored. A thickness written "a/b/c" (zoom positions) uses the first
+// value. "#!scale k" scales every length. Other "#" lines and "//" tails are comments; the
+// first comment line becomes the title. Returns the lens in the PBRT format parsePBRTLens reads.
+function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
+  let title = '';
+  let scale = 1;
+  const rows = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.split('//')[0].trim();
+    if (!line) continue;
+    if (line.startsWith('#')) {
+      const directive = line.match(/^#!\s*scale\s+([-+\d.eE]+)/i);
+      if (directive) scale = Number(directive[1]);
+      else if (!title && !/^#\s*(EFL|FOV)\b/i.test(line)) title = line.replace(/^#\s*/, '');
+      continue;
+    }
+    const tok = line.split(/\s+/);
+    if (tok.length < 4) continue;
+    const radius = parseFloat(tok[0]);
+    const thickness = parseFloat(tok[1]);     // "a/b/c" zoom positions: the first
+    const matl = tok[2].toLowerCase();
+    const nums = tok.slice(3).map(Number);
+    if (!Number.isFinite(radius) || !Number.isFinite(thickness) || nums.some(Number.isNaN)) {
+      throw new Error(`cannot read row "${line}"`);
+    }
+    let n, sa;
+    if (matl === 'air' || matl === 'iris') {
+      n = 1;
+      sa = nums[0];
+    } else if (nums.length >= 3) {
+      [n, , sa] = nums;            // index, vno (ignored), semi-aperture, [ry]
+    } else {
+      throw new Error(`row "${line}" needs index, vno and semi-aperture`);
+    }
+    if (!(sa > 0)) throw new Error(`row "${line}" has no semi-aperture`);
+    rows.push({ iris: matl === 'iris', radius, thickness, n, sa });
+  }
+  if (!rows.length) throw new Error('no surface rows found');
+  if (!rows.some(r => r.iris)) throw new Error('no IRIS row (aperture stop)');
+  if (!(scale > 0)) throw new Error('bad #!scale');
+  const fmt = v => +v.toPrecision(8);
+  const lines = rows.map(r => r.iris
+    ? `0 ${fmt(r.thickness * scale)} 0 ${fmt(2 * r.sa * scale)}`
+    : `${fmt(r.radius * scale)} ${fmt(r.thickness * scale)} ${fmt(r.n)} ${fmt(2 * r.sa * scale)}`);
+  const name = (title || fallbackTitle).replace(/[#<>&"]/g, '');
+  const header = `# ${name}${scale !== 1 ? ` (scale ${scale})` : ''}`;
+  return [header, '# radius thickness N aperture', ...lines].join('\n') + '\n';
+}
+
 function parsePBRTLens(datText) {
   const LENS = [];                 // [radius, thicknessToNext, n, semiAperture]
   let IRIS_IDX = -1;
@@ -368,6 +420,40 @@ function brightnessScore(nodes, box) {
   return [cells[cells.length - 1][0], total];
 }
 
+// Sun-disk blur ("defocus") Jacobian of a ghost: how its image moves when the light
+// direction changes, at a fixed point of the iris. A ghost moves almost rigidly with the
+// light, so a sun of angular radius r blurs it by the disk {J u r, |u| <= 1}. Returned in the
+// zone frame (light in the xz plane) as [ds/dtheta (2), ds/d(tangential angle) (2)], mm/rad.
+// The tangential column uses rotational symmetry: s(Rp, RL) = R s(p, L).
+const SUN_J_FLOATS = 12;   // per zone: 3 channels x 4
+function sunJacobian(M, seq, c, px, py, theta) {
+  const hp = 1e-3 * M.PUPIL_RADIUS, ht = 2e-4;
+  const f = (x, y, th) => traceCPU(M, seq, c, x, y, Math.sin(th), 0, Math.cos(th));
+  const r0 = f(px, py, theta);
+  const rx1 = f(px + hp, py, theta), rx0 = f(px - hp, py, theta);
+  const ry1 = f(px, py + hp, theta), ry0 = f(px, py - hp, theta);
+  const rt1 = f(px, py, theta + ht), rt0 = f(px, py, theta - ht);
+  if (!r0 || !rx1 || !rx0 || !ry1 || !ry0 || !rt1 || !rt0) return null;
+  const d = (a, b, h, k) => (a[k] - b[k]) / (2 * h);
+  // [sensor x, sensor y, aperture x, aperture y] derivatives w.r.t. pupil x, pupil y, theta
+  const Dx = [0, 1, 2, 3].map(k => d(rx1, rx0, hp, k));
+  const Dy = [0, 1, 2, 3].map(k => d(ry1, ry0, hp, k));
+  const Dt = [0, 1, 2, 3].map(k => d(rt1, rt0, ht, k));
+  // tangential (phi) derivative at a fixed pupil point: R90 out - D_p (R90 p)
+  const Dphi = [-r0[1], r0[0], -r0[3], r0[2]].map((v, k) => v - (Dx[k] * -py + Dy[k] * px));
+  // hold the aperture point fixed: ds|a = ds|p - S_p A_p^-1 da|p
+  const det = Dx[2] * Dy[3] - Dy[2] * Dx[3];
+  if (Math.abs(det) < 1e-12) return null;
+  const atFixedA = D => {
+    const ia = (Dy[3] * D[2] - Dy[2] * D[3]) / det, ib = (-Dx[3] * D[2] + Dx[2] * D[3]) / det;
+    return [D[0] - Dx[0] * ia - Dy[0] * ib, D[1] - Dx[1] * ia - Dy[1] * ib];
+  };
+  const jt = atFixedA(Dt);
+  const sinT = Math.sin(theta);
+  const jp = sinT < 1e-3 ? [-jt[1], jt[0]] : atFixedA(Dphi).map(v => v / sinT);
+  return [jt[0], jt[1], jp[0], jp[1]];
+}
+
 function fitZone(M, g, m) {
   const seq = M.GHOST_STEPS[g];
   const irisMax = M.LENS[M.IRIS_IDX][3];
@@ -406,6 +492,7 @@ function fitZone(M, g, m) {
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
   let rMin = 1e9, greenSamples = 0;
   for (let c = 0; c < 3; c++) {
+    let chief = null, chiefA = Infinity;   // valid sample closest to the iris centre
     const A = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_TERMS));
     const Y = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_OUTPUTS));
     let count = 0, tauMax = 0;
@@ -428,12 +515,16 @@ function fitZone(M, g, m) {
         }
         count++;
         if (r[4] <= 1) {
+          const aR = Math.hypot(r[2], r[3]);
+          if (aR < chiefA) { chiefA = aR; chief = [px, py]; }
           tauMax = Math.max(tauMax, r[5]);
           rMin = Math.min(rMin, Math.hypot(r[0], r[1]));
         }
       }
     }
     if (c === 1) greenSamples = count;
+    const J = chief && sunJacobian(M, seq, c, chief[0], chief[1], theta);
+    M.coefs.set(J || [0, 0, 0, 0], M.sunJBase + zoneIdx * SUN_J_FLOATS + c * 4);
 
     const ridge = 1e-6 * Math.max(count, 1);
     for (let d = 1; d <= FIT_DEGREES; d++) {
@@ -465,7 +556,8 @@ async function fitGhostPolynomials(M, onProgress, opts = {}) {
   const fitFloats = nGZ * 3 * FIT_DEGREES * FIT_STRIDE;
   M.zones = new Float32Array(nGZ * 8);
   M.maskBase = fitFloats;
-  M.coefs = new Float32Array(fitFloats + nGZ * MASK_N * MASK_N);
+  M.sunJBase = fitFloats + nGZ * MASK_N * MASK_N;
+  M.coefs = new Float32Array(M.sunJBase + nGZ * SUN_J_FLOATS);
 
   for (let g = 0; g < M.NUM_GHOSTS; g++) {
     onProgress(g + 1, M.NUM_GHOSTS);
@@ -503,19 +595,22 @@ function subsetGhosts(M, keepFraction) {
 
   const fitPerGhost = NUM_ZONES * 3 * FIT_DEGREES * FIT_STRIDE;
   const maskPerGhost = NUM_ZONES * MASK_N * MASK_N;
+  const jPerGhost = NUM_ZONES * SUN_J_FLOATS;
   const zones = new Float32Array(count * NUM_ZONES * 8);
-  const coefs = new Float32Array(count * (fitPerGhost + maskPerGhost));
+  const coefs = new Float32Array(count * (fitPerGhost + maskPerGhost + jPerGhost));
   const maskBase = count * fitPerGhost;
+  const sunJBase = maskBase + count * maskPerGhost;
   kept.forEach(({ g }, k) => {
     zones.set(M.zones.subarray(g * NUM_ZONES * 8, (g + 1) * NUM_ZONES * 8), k * NUM_ZONES * 8);
     coefs.set(M.coefs.subarray(g * fitPerGhost, (g + 1) * fitPerGhost), k * fitPerGhost);
     coefs.set(M.coefs.subarray(M.maskBase + g * maskPerGhost, M.maskBase + (g + 1) * maskPerGhost), maskBase + k * maskPerGhost);
+    coefs.set(M.coefs.subarray(M.sunJBase + g * jPerGhost, M.sunJBase + (g + 1) * jPerGhost), sunJBase + k * jPerGhost);
   });
   return Object.assign({}, M, {
     ghosts: kept.map(({ g }) => M.ghosts[g]),
     GHOST_STEPS: kept.map(({ g }) => M.GHOST_STEPS[g]),
     ghostScore: kept.map(k => k.score),
-    NUM_GHOSTS: count, zones, coefs, maskBase,
+    NUM_GHOSTS: count, zones, coefs, maskBase, sunJBase,
     TOTAL_GHOSTS: M.NUM_GHOSTS, FIT_GHOSTS: ranking.length,
   });
 }

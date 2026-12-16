@@ -7,29 +7,31 @@ const getVal = id => +$(id).value;
 
 const DEFAULT_LENS = 0;
 const MAX_JITTER_PASSES = 16;
-const PARAM_BYTES = 112;          // 7 x vec4f
+const PARAM_BYTES = 128;          // 8 x vec4f
 const PARAM_STRIDE = 256;         // dynamic-offset alignment: one param block per Hullin pass
 const ACC_MAX_FRAMES = 1023;      // history window (running average, then exponential)
 const SUN_ANGULAR_RADIUS = 0.0047; // rad
 const DENOISE_RADIUS = 2;
 const GRID_MAX = 64;               // largest Hullin grid (cells per side)
+const TILE_LIST_CAP = 1 << 23;     // gather rasterizer: max (primitive, tile) pairs per pass
+const PRIM_CAP = 1 << 19;          // gather rasterizer: max primitives (triangles / splats) per pass
+const PRIM_BYTES = 12 * 16;        // one primitive record (TRI_VEC4 vec4f)
 
 // ---------------------------------------------------------------------------
 // UI
 // ---------------------------------------------------------------------------
 // [id, label, min, max, step, default]  (iris / iso ranges are set per lens)
 const SLIDERS = [
-  ['deg', 'Polynomial degree (1 = linear)', 1, 5, 1, 5],
+  ['deg', 'Polynomial degree (polynomial methods)', 1, 5, 1, 3],
   ['spp', 'log2 samples per ghost and channel', 10, 20, 1, 15],
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
   ['sun', 'Sun size ×', 0, 8, 0.1, 1],
   ['expo', 'Exposure (log10)', 3, 8, 0.1, 5],
-  ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 100],
+  ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 50],
   ['vis', 'Hide ghosts dimmer than (display level /255)', 0, 8, 0.05, 0.5],
   ['iso', 'Isolate ghost (−1 = all, 0 = brightest)', -1, 100, 1, -1],
-  ['grid', 'Hullin 2011 grid cells per side', 8, GRID_MAX, 4, 32],
-  ['hjit', 'Hullin sun-jitter passes per frame (multi-pass)', 1, MAX_JITTER_PASSES, 1, 4],
-  ['hsun', 'Hullin sun-disk samples (single pass)', 1, 32, 1, 8],
+  ['grid', 'Sparse grid cells per side', 8, GRID_MAX, 4, 32],
+  ['hjit', 'Grid sun-jitter passes per frame (multi-pass)', 1, MAX_JITTER_PASSES, 1, 1],
   ['az', 'Sun azimuth', -0.6, 0.6, 0.01, 0.1],
   ['el', 'Sun elevation', -0.15, 0.6, 0.01, 0.12],
 ];
@@ -108,13 +110,17 @@ function updateCamera() {
 // GPU state
 // ---------------------------------------------------------------------------
 let device, ctx, canvasFormat;
-let computeBGL, hwBGL;
-let csPipeline, gvPipeline, rsPipeline, resolvePipeline, hwPipeline, renderPipeline;
+let computeBGL, hwBGL, binBGL;
+let csPipeline, gvPipeline, resolvePipeline, hwPipeline, renderPipeline;
+let binCountPipeline, binScanPipeline, binFillPipeline, gatherPipeline, nodeBuildPipeline, primBuildPipeline;
+let primBuffer;
+let nodeBuffer, levelUniform;
 let paramBuffers = [], renderUniform;
 let width = 0, height = 0, pixelScale = 1;
 let accBuffers = [], histBuffers = [], dummyTarget, dummyView;
+let tileCountBuffer, tileOffsetBuffer, tileListBuffer, numTiles = 0;
 let lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer;
-let computeBindGroups = [], hwBindGroups = [], renderBindGroup;
+let computeBindGroups = [], hwBindGroups = [], binBindGroups = [], renderBindGroup;
 
 let M = null;                 // model on the GPU: the brightest `keep` % of the ghosts of fullModel (optics.js)
 let fullModel = null;         // fitted model with every ghost that can reach the sensor
@@ -151,6 +157,13 @@ function rebuildBindGroups() {
     param(i), buf(lensBuffer), buf(stepBuffer), buf(zoneBuffer), buf(coefBuffer),
     buf(accBuffers[i]), buf(vertBuffer), buf(histBuffers[i]), buf(ghostListBuffer),
   ]));
+  binBindGroups = [0, 1].map(i => device.createBindGroup({
+    layout: binBGL,
+    entries: [[0, param(i)], [5, buf(accBuffers[i])], [6, buf(vertBuffer)],
+      [9, buf(tileCountBuffer)], [10, buf(tileOffsetBuffer)], [11, buf(tileListBuffer)],
+      [12, buf(nodeBuffer)], [13, { buffer: levelUniform, size: 16 }], [14, buf(primBuffer)]]
+      .map(([binding, resource]) => ({ binding, resource })),
+  }));
   if (hwPipeline) {
     hwBindGroups = [0, 1].map(i => bind(hwBGL, [param(i), buf(vertBuffer), buf(accBuffers[i])]));
   }
@@ -175,6 +188,12 @@ function resize() {
   if (dummyTarget) dummyTarget.destroy();
   dummyTarget = device.createTexture({ size: [width, height], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
   dummyView = dummyTarget.createView();
+
+  // Gather rasterizer tiles: counts + fill cursors, and the prefix-summed offsets
+  [tileCountBuffer, tileOffsetBuffer].forEach(b => b && b.destroy());
+  numTiles = Math.ceil(width / GATHER_TILE) * Math.ceil(height / GATHER_TILE);
+  tileCountBuffer = device.createBuffer({ size: numTiles * 8 + 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  tileOffsetBuffer = device.createBuffer({ size: (numTiles + 1) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
 
   accFrames = 0;
   rebuildBindGroups();
@@ -213,6 +232,11 @@ function uploadModel(model) {
   ensureVertBuffer(model);
 }
 
+// Sun-blur pyramid over the grid cells (see shaders.js): levels 1..numLevels, 2 vec4f per node
+const levelSize = (N, l) => (N + (1 << l) - 1) >> l;
+const numLevels = N => { let l = 0; while (levelSize(N, l) > 1) l++; return l; };
+const nodesPerGrid = N => { let n = 0; for (let l = 1; l <= numLevels(N); l++) n += levelSize(N, l) ** 2; return n; };
+
 // Hullin grid vertices: VERT_VEC4 vec4f for every (ghost, channel, grid vertex). The buffer is
 // sized for the current grid setting (and grown on demand), and the grid slider is limited so
 // that it never exceeds what the device can bind.
@@ -230,6 +254,8 @@ function ensureVertBuffer(model = M) {
   if (vertBuffer) vertBuffer.destroy();
   vertCapGrid = want;
   vertBuffer = device.createBuffer({ size: bytesPerVertex * (want + 1) ** 2, usage: GPUBufferUsage.STORAGE });
+  if (nodeBuffer) nodeBuffer.destroy();
+  nodeBuffer = device.createBuffer({ size: Math.max(1, model.NUM_GHOSTS) * 3 * nodesPerGrid(want) * 32, usage: GPUBufferUsage.STORAGE });
   rebuildBindGroups();
 }
 
@@ -303,47 +329,56 @@ function prepareFrame() {
   return { count: list.length, key: list.join(), fade, seed: 0, accFrames: 0 };
 }
 
-function packParams(method, jitterIdx, passes, frame, singlePass) {
+function packParams(method, jitterIdx, passes, frame, sunMode) {
   return new Float32Array([
     ...cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'),
-    method === 0 ? 0 : 1, method === 2 ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
+    method === 1 || method === 3 ? 1 : 0, isGrid(method) ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
     getVal('iris'), getVal('blades'), width, height,
-    pixelScale, frame.seed, frame.count, 0,
+    pixelScale, frame.seed, frame.count, getVal('deg'),
     D_THETA, NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
-    frame.accFrames, M.maskBase, singlePass ? 1 : 0, getVal('hsun'),
+    frame.accFrames, M.maskBase, sunMode, 0,
+    TILE_LIST_CAP, M.sunJBase, PRIM_CAP, 0,
   ]);
 }
 
-// method: 0 exact ray trace, 1 polynomial, 2 Hullin grid; useHw selects the raster path for Hullin.
-// sunMode (Hullin only): 0 = jitter the light per pass (re-trace), 1 = single pass with offset rays
+// Sparse ray grid methods: 2 = traced vertices (Hullin 2011), 3 = polynomial vertices
+const isGrid = method => method === 2 || method === 3;
+
+// method: 0 exact ray trace, 1 polynomial, 2 sparse grid (traced), 3 sparse grid (polynomial).
+// useHw selects the hardware raster for the grid methods (otherwise the compute gather).
+// sunMode (grid only): 0 = jitter the light per pass (re-evaluate), 1 = single pass with offset rays
 function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('sunmode')) {
   encoder.clearBuffer(accBuffers[bufIdx]);
 
-  const hasSun = method === 2 && SUN_ANGULAR_RADIUS * getVal('sun') > 0;
-  const singlePass = hasSun && sunMode === 1;
+  const hasSun = isGrid(method) && SUN_ANGULAR_RADIUS * getVal('sun') > 0;
+  const singlePass = hasSun && sunMode > 0;
   if (singlePass) useHw = false;                       // the single-pass rasterizer is the compute one
   const jitter = hasSun && !singlePass;
   const passes = jitter ? Math.min(getVal('hjit'), MAX_JITTER_PASSES) : 1;
-  const slots = method === 2 ? passes : 1;
+  const slots = isGrid(method) ? passes : 1;
   for (let k = 0; k < slots; k++) {
-    device.queue.writeBuffer(paramBuffers[bufIdx], k * PARAM_STRIDE, packParams(method, frame.seed * passes + k, passes, frame, singlePass));
+    device.queue.writeBuffer(paramBuffers[bufIdx], k * PARAM_STRIDE, packParams(method, frame.seed * passes + k, passes, frame, singlePass ? sunMode : 0));
   }
 
-  const dispatch = (pipeline, threads, slot) => {
-    const groups = Math.ceil(threads / 64);
-    const gx = Math.min(groups, 65535);
+  const dispatchGroups = (pipeline, gx, gy, slot, groups = computeBindGroups, level = 0) => {
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, computeBindGroups[bufIdx], [slot * PARAM_STRIDE]);
-    pass.dispatchWorkgroups(gx, Math.ceil(groups / gx));
+    pass.setBindGroup(0, groups[bufIdx], groups === binBindGroups ? [slot * PARAM_STRIDE, level * 256] : [slot * PARAM_STRIDE]);
+    pass.dispatchWorkgroups(gx, gy);
     pass.end();
+  };
+  const dispatch = (pipeline, threads, slot, groups, level) => {
+    const n = Math.ceil(threads / 64);
+    const gx = Math.min(n, 65535);
+    dispatchGroups(pipeline, gx, Math.ceil(n / gx), slot, groups, level);
   };
 
   const n = frame.count;
   if (n > 0) {
-    if (method === 2) {
+    if (isGrid(method)) {
       const grid = getVal('grid');
+      const numTris = n * 3 * grid * grid * 2;
       for (let k = 0; k < passes; k++) {
         dispatch(gvPipeline, n * 3 * (grid + 1) ** 2, k);
         if (useHw && hwPipeline) {
@@ -355,7 +390,17 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
           pass.draw(n * 3 * grid * grid * 2 * 3);
           pass.end();
         } else {
-          dispatch(rsPipeline, n * 3 * grid * grid * 2, k);
+          // Single-pass sun blur: energy pyramid for the level-of-detail splats
+          if (singlePass) {
+            for (let l = 1; l <= numLevels(grid); l++) dispatch(nodeBuildPipeline, n * 3 * levelSize(grid, l) ** 2, k, binBindGroups, l);
+          }
+          // Gather: build records -> count per tile -> prefix sum -> fill -> one workgroup per tile
+          encoder.clearBuffer(tileCountBuffer);
+          dispatch(primBuildPipeline, numTris, k, binBindGroups);
+          dispatch(binCountPipeline, numTris, k, binBindGroups);
+          dispatchGroups(binScanPipeline, 1, 1, k, binBindGroups);
+          dispatch(binFillPipeline, numTris, k, binBindGroups);
+          dispatchGroups(gatherPipeline, Math.ceil(width / GATHER_TILE), Math.ceil(height / GATHER_TILE), k, binBindGroups);
         }
       }
     } else {
@@ -367,7 +412,7 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
 
 // Everything that changes the flare image (display-only settings are excluded).
 function stateSignature(ghostKey) {
-  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit', 'hsun', 'keep'];
+  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
   return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').checked, ghostKey]);
 }
 
@@ -441,9 +486,13 @@ $('bench').onclick = async () => {
   const runs = [
     [`Ray traced`, 0, false],
     [`Polynomial deg ${getVal('deg')}`, 1, false],
-    [`Hullin grid ${getVal('grid')}, compute raster`, 2, false],
-    ...(hwPipeline ? [[`Hullin grid ${getVal('grid')}, hardware raster`, 2, true]] : []),
-    ...(SUN_ANGULAR_RADIUS * getVal('sun') > 0 ? [[`Hullin grid ${getVal('grid')}, single-pass sun disk`, 2, false, 1]] : []),
+    ...[[2, 'traced'], [3, `poly deg ${getVal('deg')}`]].flatMap(([m, kind]) => [
+      [`Grid ${getVal('grid')} ${kind}, compute gather`, m, false],
+      ...(hwPipeline ? [[`Grid ${getVal('grid')} ${kind}, hardware raster`, m, true]] : []),
+      ...(SUN_ANGULAR_RADIUS * getVal('sun') > 0 ? [
+        [`Grid ${getVal('grid')} ${kind}, single-pass sun (traced derivatives)`, m, false, 1],
+        [`Grid ${getVal('grid')} ${kind}, single-pass sun (fitted blur)`, m, false, 2]] : []),
+    ]),
   ];
 
   const lines = [];
@@ -469,6 +518,23 @@ $('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${le
 $('lensSel').value = DEFAULT_LENS;
 $('lensSel').onchange = () => loadLens(getVal('lensSel'));
 $('coat').onchange = () => loadLens(lensIndex);   // coating is baked into the polynomial fit
+// Upload a lens prescription (.fx rows: radius thickness material [index vno] semi-aperture)
+$('lensFile').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file || isBusy && !fullModel) return;
+  try {
+    const pbrt = fxToPBRT(await file.text(), file.name.replace(/\.[^.]*$/, ''));
+    parsePBRTLens(pbrt);   // validate before adding it to the list
+    pbrtDatStrings.push(pbrt);
+    const index = pbrtDatStrings.length - 1;
+    $('lensSel').insertAdjacentHTML('beforeend', `<option value="${index}">${lensLabel(pbrt, index)}</option>`);
+    loadLens(index);
+  } catch (err) {
+    $('info').textContent = `Could not read ${file.name}: ${err.message}`;
+    console.error(err);
+  }
+};
 
 // ---------------------------------------------------------------------------
 // WebGPU initialization
@@ -519,8 +585,30 @@ $('coat').onchange = () => loadLens(lensIndex);   // coating is baked into the p
       ],
     });
     const computeLayout = device.createPipelineLayout({ bindGroupLayouts: [computeBGL] });
-    [csPipeline, gvPipeline, rsPipeline, resolvePipeline] = ['cs', 'gv', 'rs', 'resolve'].map(entryPoint =>
+    [csPipeline, gvPipeline, resolvePipeline] = ['cs', 'gv', 'resolve'].map(entryPoint =>
       device.createComputePipeline({ layout: computeLayout, compute: { module: computeModule, entryPoint } }));
+
+    // Gather rasterizer (own layout: it needs the tile buffers but not the lens tables)
+    binBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        { binding: 5, visibility: STAGE, buffer: rw },   // acc
+        { binding: 6, visibility: STAGE, buffer: rw },   // verts
+        { binding: 9, visibility: STAGE, buffer: rw },   // tile counts / cursors
+        { binding: 10, visibility: STAGE, buffer: rw },  // tile offsets
+        { binding: 11, visibility: STAGE, buffer: rw },  // tile lists
+        { binding: 12, visibility: STAGE, buffer: rw },  // sun-blur pyramid
+        { binding: 13, visibility: STAGE, buffer: { type: 'uniform', hasDynamicOffset: true } },  // pyramid level
+        { binding: 14, visibility: STAGE, buffer: rw },  // primitive records
+      ],
+    });
+    const binLayout = device.createPipelineLayout({ bindGroupLayouts: [binBGL] });
+    [binCountPipeline, binScanPipeline, binFillPipeline, gatherPipeline, nodeBuildPipeline, primBuildPipeline] = ['binCount', 'binScan', 'binFill', 'gather', 'nodeBuild', 'primBuild'].map(entryPoint =>
+      device.createComputePipeline({ layout: binLayout, compute: { module: computeModule, entryPoint } }));
+    tileListBuffer = device.createBuffer({ size: TILE_LIST_CAP * 4, usage: GPUBufferUsage.STORAGE });
+    primBuffer = device.createBuffer({ size: PRIM_CAP * PRIM_BYTES, usage: GPUBufferUsage.STORAGE });
+    levelUniform = device.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    for (let l = 0; l < 16; l++) device.queue.writeBuffer(levelUniform, l * 256, new Uint32Array([l, 0, 0, 0]));
 
     // Hardware rasterizer for the Hullin grid (optional: disabled if the device rejects it)
     try {

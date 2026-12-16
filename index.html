@@ -142,21 +142,24 @@
       <label>Method<select id="method">
           <option value="1">Polynomial (zoned, fitted)</option>
           <option value="0">Ray traced (ground truth)</option>
-          <option value="2">Hullin 2011 (sparse ray grid mesh)</option>
+          <option value="2">Sparse ray grid, traced (Hullin 2011)</option>
+          <option value="3">Sparse ray grid, polynomial vertices</option>
         </select></label>
       <label>Lens<select id="lensSel"></select></label>
+      <label>Load lens file (.fx)<input type="file" id="lensFile" accept=".fx,.txt,.dat"></label>
       <label>View<select id="view">
           <option value="0">Selected method</option>
           <option value="1">Ground truth</option>
           <option value="2">Difference (red: method brighter)</option>
         </select></label>
-      <label>Hullin raster (hardware)<select id="raster">
-          <option value="0">Off (compute)</option>
-          <option value="1" selected>On</option>
+      <label>Grid rasterizer<select id="raster">
+          <option value="0" selected>Compute (tile-binned gather)</option>
+          <option value="1">Hardware</option>
         </select></label>
-      <label>Hullin sun disk<select id="sunmode">
-          <option value="0">Multi-pass (jitter light, re-trace)</option>
-          <option value="1" selected>Single pass (offset rays, compute raster)</option>
+      <label>Grid sun disk<select id="sunmode">
+          <option value="0">Multi-pass (jitter light, re-evaluate grid)</option>
+          <option value="1">Single pass, traced derivatives (compute)</option>
+          <option value="2" selected>Single pass, fitted defocus blur (compute)</option>
         </select></label>
       <div id="sl"></div>
       <label>Iris blades<select id="blades">
