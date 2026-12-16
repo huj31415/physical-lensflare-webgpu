@@ -1,0 +1,345 @@
+// ===========================================================================
+// exportFit.js — export the fitted lens model as a raw float texture (plus a GLSL include
+// and a JSON manifest) for use outside this page, e.g. in a Minecraft shader pack.
+//
+// Texture: RGBA, FLOAT (f32) or HALF_FLOAT (f16), little endian, EXPORT_TEX_WIDTH texels
+// wide. The data is one linear array of floats: float i lives in texel (i/4 % W, i/4 / W),
+// component i % 4. Every section starts on a texel boundary.
+// ===========================================================================
+
+const EXPORT_TEX_WIDTH = 1024;   // texels per row
+
+// float -> IEEE half (round to nearest even), as uint16
+function floatToHalf(x) {
+  const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+  f32[0] = x;
+  const b = u32[0];
+  const sign = (b >>> 16) & 0x8000;
+  const exp = (b >>> 23) & 0xff;
+  let mant = b & 0x7fffff;
+  if (exp === 0xff) return sign | 0x7c00 | (mant ? 0x200 : 0);          // inf / nan
+  let e = exp - 127 + 15;
+  if (e >= 0x1f) return sign | 0x7c00;                                 // overflow -> inf
+  if (e <= 0) {                                                        // subnormal / zero
+    if (e < -10) return sign;
+    mant |= 0x800000;
+    const shift = 14 - e;
+    let h = mant >>> shift;
+    const rem = mant & ((1 << shift) - 1), half = 1 << (shift - 1);
+    if (rem > half || (rem === half && (h & 1))) h++;
+    return sign | h;
+  }
+  let h = (e << 10) | (mant >>> 13);
+  const rem = mant & 0x1fff;
+  if (rem > 0x1000 || (rem === 0x1000 && (h & 1))) h++;                // may carry into the exponent: still correct
+  return sign | h;
+}
+
+// Builds the export of model M (the ghosts as currently kept, brightest first) for one
+// polynomial degree. Returns { bin, glsl, json, width, height }.
+function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_${precision}.bin`) {
+  const deg = Math.max(1, Math.min(FIT_DEGREES, degree | 0));
+  const T = ((deg + 1) * (deg + 2)) / 2;                // terms of total degree <= deg
+  const tauTexels = Math.ceil((T + 1) / 4);             // tau terms + log(tau) upper clamp
+  const fitTexels = T + tauTexels;                      // per (ghost, zone, channel)
+  const nG = M.NUM_GHOSTS, nZ = NUM_ZONES, nGZ = nG * nZ;
+
+  // ---- sections (sizes in floats, all multiples of 4)
+  const sections = [
+    ['GHOSTS', nG * 4, 'per ghost: [brightness score, surface i, surface j, step count]'],
+    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid, rMin, score, flux]'],
+    ['FITS', nGZ * 3 * fitTexels * 4, `per ghost, zone and channel (R, G, B): ${T} texels [sensor x, sensor y, aperture x, aperture y] (one per Chebyshev term), then ${tauTexels} texels of log(tau) terms followed by the log(tau) upper clamp`],
+    ['MASKS', nGZ * MASK_N * MASK_N, `per ghost and zone: ${MASK_N} x ${MASK_N} grid (row-major, j = v) of max(rho, |sensor| / ROI); <= 1 inside the ghost`],
+    ['SUNJ', nGZ * SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
+    ['LENS', M.NUM_SURFACES * 8, 'per surface: [z, radius, semi-aperture, is iris], [n R, n G, n B, coating lambda0 nm]'],
+    ['STEPS', nG * STEP_STRIDE, `per ghost: [count, packed steps...] (bits 0-7 surface, bit 8 reversed, bit 9 reflect)`],
+  ];
+  const offsets = {};
+  let total = 0;
+  for (const [key, size] of sections) {
+    offsets[key] = total;
+    total += size;
+  }
+  const texels = total / 4;
+  const width = EXPORT_TEX_WIDTH;
+  const height = Math.max(1, Math.ceil(texels / width));
+  const data = new Float32Array(width * height * 4);
+
+  // ---- fill
+  for (let g = 0; g < nG; g++) {
+    const [si, sj] = M.ghosts[g];
+    data.set([M.ghostScore ? M.ghostScore[g] : 0, si, sj, M.GHOST_STEPS[g].length], offsets.GHOSTS + g * 4);
+    const steps = M.GHOST_STEPS[g];
+    data[offsets.STEPS + g * STEP_STRIDE] = steps.length;
+    data.set(steps, offsets.STEPS + g * STEP_STRIDE + 1);
+  }
+  data.set(M.zones.subarray(0, nGZ * 8), offsets.ZONES);
+  data.set(M.coefs.subarray(M.maskBase, M.maskBase + nGZ * MASK_N * MASK_N), offsets.MASKS);
+  data.set(M.coefs.subarray(M.sunJBase, M.sunJBase + nGZ * SUN_J_FLOATS), offsets.SUNJ);
+  for (let z = 0; z < nGZ; z++) {
+    for (let c = 0; c < 3; c++) {
+      const src = ((z * 3 + c) * FIT_DEGREES + (deg - 1)) * FIT_STRIDE;   // optics.js layout
+      const dst = offsets.FITS + (z * 3 + c) * fitTexels * 4;
+      for (let t = 0; t < T; t++) {
+        for (let o = 0; o < 4; o++) data[dst + t * 4 + o] = M.coefs[src + o * POLY_TERMS + t];
+        data[dst + T * 4 + t] = M.coefs[src + 4 * POLY_TERMS + t];
+      }
+      data[dst + T * 4 + T] = M.coefs[src + POLY_OUTPUTS * POLY_TERMS];  // log(tau) clamp
+    }
+  }
+  M.LENS.forEach((s, k) => {
+    data.set([M.Z_POS[k], s[0], s[3], k === M.IRIS_IDX ? 1 : 0,
+      M.IOR[0][k], M.IOR[1][k], M.IOR[2][k], M.coatLambda0[k]], offsets.LENS + k * 8);
+  });
+
+  // ---- encode (little endian)
+  let bin;
+  if (precision === 'f16') {
+    const view = new DataView(new ArrayBuffer(data.length * 2));
+    for (let i = 0; i < data.length; i++) view.setUint16(i * 2, floatToHalf(data[i]), true);
+    bin = view.buffer;
+  } else {
+    const view = new DataView(new ArrayBuffer(data.length * 4));
+    for (let i = 0; i < data.length; i++) view.setFloat32(i * 4, data[i], true);
+    bin = view.buffer;
+  }
+
+  const consts = {
+    NUM_GHOSTS: nG, NUM_ZONES: nZ, D_THETA, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
+    FIT_TEXELS: fitTexels, TAU_TEXELS: tauTexels, SUN_J_FLOATS, STEP_STRIDE,
+    NUM_SURFACES: M.NUM_SURFACES, IRIS_IDX: M.IRIS_IDX, IRIS_MAX_RADIUS: M.LENS[M.IRIS_IDX][3],
+    PUPIL_RADIUS: M.PUPIL_RADIUS, Z_SENSOR: M.Z_SENSOR, FOCAL_LENGTH: M.FOCAL_LENGTH,
+    SENSOR_WIDTH, ROI: M.roi, SUN_ANGULAR_RADIUS: typeof SUN_ANGULAR_RADIUS !== 'undefined' ? SUN_ANGULAR_RADIUS : 0.0047,
+    WAVELENGTHS_NM,
+  };
+  const manifest = {
+    name, generator: 'Lens flare ghost lab', precision,
+    texture: { width, height, format: 'RGBA', type: precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT', endian: 'little',
+      bytes: bin.byteLength, addressing: 'float i -> texel (floor(i/4) % width, floor(i/4) / width), component i % 4' },
+    sections: Object.fromEntries(sections.map(([key, size, desc]) => [key, { offsetFloats: offsets[key], sizeFloats: size, offsetTexels: offsets[key] / 4, layout: desc }])),
+    constants: consts,
+    ghosts: M.ghosts.map((s, g) => ({ index: g, surfaces: s, score: M.ghostScore ? M.ghostScore[g] : 0 })),
+  };
+
+  return { bin, glsl: flareGlsl(name, precision, width, height, offsets, consts, texPath), json: JSON.stringify(manifest, null, 2), width, height };
+}
+
+const glslFloat = x => {
+  const s = Number(x).toPrecision(9);
+  return /[.eE]/.test(s) ? s : s + '.0';
+};
+
+function flareGlsl(name, precision, width, height, offsets, c, binName) {
+  const fmt = precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
+  const type = precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
+  return `// ===========================================================================
+// ${name}: lens flare ghost model exported by the Lens flare ghost lab.
+// Data: ${binName}, a raw ${width} x ${height} RGBA ${type} texture (little endian, linear).
+//
+// Loading it as a raw custom texture, for example (check your loader's documentation):
+//   Iris (shaders.properties):
+//     customTexture.flareData = ${binName} TEXTURE_2D ${fmt} ${width} ${height} RGBA ${type}
+//   OptiFine (shaders.properties):
+//     texture.composite.flareData = ${binName} TEXTURE_2D ${fmt} ${width} ${height} RGBA ${type}
+// Bind it to the sampler FLARE_DATA (define FLARE_DATA before including this file, default
+// flareData) with NEAREST filtering; everything is read with texelFetch.
+//
+// Conventions (same as the lab):
+//  * Lens space: x right, y up on the sensor are mirrored (an image point at sensor (sx, sy)
+//    mm lands at pixel (W/2 - sx*K, H/2 + sy*K), y down, K = imageWidth / FLARE_SENSOR_WIDTH).
+//  * Light direction in lens space: L = (-dot(sun, right), -dot(sun, up), dot(sun, forward))
+//    for a world-space unit vector 'sun' towards the sun and the camera basis.
+//  * A ghost sample: pick a pupil point q in [0,1]^2 of the zone's pupil box (flareLookup),
+//    evaluate flarePoly with qn = 2q - 1, keep it if rho <= 1 and the aperture point is inside
+//    the iris (flareIrisOK), and splat energy tau * boxArea / numSamples into the pixel of the
+//    sensor point, per channel (R, G, B = 650, 550, 450 nm).
+//  * Sun disk blur: flareSunJ gives J (mm per unit sun-disk offset when multiplied by the sun's
+//    angular radius) so the ghost image moves by J u for a point u of the unit sun disk.
+// ===========================================================================
+
+#ifndef FLARE_DATA
+#define FLARE_DATA flareData
+#endif
+
+#define FLARE_TEX_WIDTH ${width}
+#define FLARE_TEX_HEIGHT ${height}
+#define FLARE_NUM_GHOSTS ${c.NUM_GHOSTS}
+#define FLARE_NUM_ZONES ${c.NUM_ZONES}
+#define FLARE_D_THETA ${glslFloat(c.D_THETA)}
+#define FLARE_MASK_N ${c.MASK_N}
+#define FLARE_POLY_DEGREE ${c.POLY_DEGREE}
+#define FLARE_POLY_TERMS ${c.POLY_TERMS}
+#define FLARE_FIT_TEXELS ${c.FIT_TEXELS}
+#define FLARE_STEP_STRIDE ${c.STEP_STRIDE}
+#define FLARE_NUM_SURFACES ${c.NUM_SURFACES}
+#define FLARE_IRIS_IDX ${c.IRIS_IDX}
+#define FLARE_IRIS_MAX_RADIUS ${glslFloat(c.IRIS_MAX_RADIUS)}
+#define FLARE_PUPIL_RADIUS ${glslFloat(c.PUPIL_RADIUS)}
+#define FLARE_Z_SENSOR ${glslFloat(c.Z_SENSOR)}
+#define FLARE_FOCAL_LENGTH ${glslFloat(c.FOCAL_LENGTH)}
+#define FLARE_SENSOR_WIDTH ${glslFloat(c.SENSOR_WIDTH)}
+#define FLARE_ROI ${glslFloat(c.ROI)}
+#define FLARE_SUN_ANGULAR_RADIUS ${glslFloat(c.SUN_ANGULAR_RADIUS)}
+
+// Section offsets, in floats (all multiples of 4)
+#define FLARE_OFS_GHOSTS ${offsets.GHOSTS}
+#define FLARE_OFS_ZONES ${offsets.ZONES}
+#define FLARE_OFS_FITS ${offsets.FITS}
+#define FLARE_OFS_MASKS ${offsets.MASKS}
+#define FLARE_OFS_SUNJ ${offsets.SUNJ}
+#define FLARE_OFS_LENS ${offsets.LENS}
+#define FLARE_OFS_STEPS ${offsets.STEPS}
+
+uniform sampler2D FLARE_DATA;
+
+// texel k of the linear data
+vec4 flareTexel(int k) {
+  return texelFetch(FLARE_DATA, ivec2(k % FLARE_TEX_WIDTH, k / FLARE_TEX_WIDTH), 0);
+}
+// float i of the linear data
+float flareFloat(int i) {
+  vec4 v = flareTexel(i >> 2);
+  int c = i & 3;
+  return c == 0 ? v.x : (c == 1 ? v.y : (c == 2 ? v.z : v.w));
+}
+
+vec2 flareRot(vec2 v, float c, float s) {
+  return vec2(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+// Ghost g: x = brightness score, y/z = the two reflecting surfaces, w = step count
+vec4 flareGhost(int g) {
+  return flareTexel((FLARE_OFS_GHOSTS >> 2) + g);
+}
+
+// ---- light direction -> the two zones around its off-axis angle ----------------------------
+struct FlareZone {
+  bool ok;
+  int i0, i1;          // zone indices (ghost * FLARE_NUM_ZONES + slice)
+  float frac;          // blend between them
+  vec4 box;            // pupil box [u0, u1, v0, v1] (mm, zone frame), interpolated
+  float cosPhi, sinPhi;
+};
+
+FlareZone flareLookup(int ghost, vec3 L) {
+  FlareZone z;
+  z.ok = false; z.i0 = 0; z.i1 = 0; z.frac = 0.0; z.box = vec4(0.0); z.cosPhi = 1.0; z.sinPhi = 0.0;
+  float theta = acos(clamp(L.z, -1.0, 1.0));
+  if (theta >= FLARE_D_THETA * float(FLARE_NUM_ZONES - 1)) return z;
+  float rxy = length(L.xy);
+  if (rxy > 1e-9) { z.cosPhi = L.x / rxy; z.sinPhi = L.y / rxy; }
+  float tz = theta / FLARE_D_THETA;
+  int m = min(int(floor(tz)), FLARE_NUM_ZONES - 2);
+  z.frac = tz - float(m);
+  z.i0 = ghost * FLARE_NUM_ZONES + m;
+  z.i1 = z.i0 + 1;
+  int zt = FLARE_OFS_ZONES >> 2;
+  if (flareTexel(zt + z.i0 * 2 + 1).x < 0.5 || flareTexel(zt + z.i1 * 2 + 1).x < 0.5) return z;
+  z.box = mix(flareTexel(zt + z.i0 * 2), flareTexel(zt + z.i1 * 2), z.frac);
+  z.ok = true;
+  return z;
+}
+
+// ---- polynomial of one zone: sensor xy, aperture xy (zone frame) and tau -------------------
+void flareEvalZone(int zone, int channel, vec2 qn, out vec4 sensorAperture, out float tau) {
+  vec2 q = clamp(qn, -1.0, 1.0);
+  float tu[6], tv[6];
+  tu[0] = 1.0; tu[1] = q.x; tv[0] = 1.0; tv[1] = q.y;
+  for (int i = 2; i < 6; i++) {
+    tu[i] = 2.0 * q.x * tu[i - 1] - tu[i - 2];
+    tv[i] = 2.0 * q.y * tv[i - 1] - tv[i - 2];
+  }
+  int base = (FLARE_OFS_FITS >> 2) + (zone * 3 + channel) * FLARE_FIT_TEXELS;
+  int tauBase = (base + FLARE_POLY_TERMS) * 4;   // in floats
+  vec4 sa = vec4(0.0);
+  float lt = 0.0;
+  int t = 0;
+  for (int D = 0; D <= FLARE_POLY_DEGREE; D++) {
+    for (int b = 0; b <= D; b++) {
+      float basis = tu[D - b] * tv[b];
+      sa += flareTexel(base + t) * basis;
+      lt += flareFloat(tauBase + t) * basis;
+      t++;
+    }
+  }
+  sensorAperture = sa;
+  tau = exp(min(lt, flareFloat(tauBase + FLARE_POLY_TERMS)));
+}
+
+// Outline mask of one zone (bilinear): <= 1 inside the ghost
+float flareEvalMask(int zone, vec2 qn) {
+  vec2 uv = clamp(qn * 0.5 + 0.5, 0.0, 1.0) * float(FLARE_MASK_N - 1);
+  int i0 = min(int(floor(uv.x)), FLARE_MASK_N - 2);
+  int j0 = min(int(floor(uv.y)), FLARE_MASK_N - 2);
+  vec2 f = uv - vec2(i0, j0);
+  int base = FLARE_OFS_MASKS + zone * FLARE_MASK_N * FLARE_MASK_N + j0 * FLARE_MASK_N + i0;
+  return mix(mix(flareFloat(base), flareFloat(base + 1), f.x),
+             mix(flareFloat(base + FLARE_MASK_N), flareFloat(base + FLARE_MASK_N + 1), f.x), f.y);
+}
+
+// Both zones around L at the same normalised pupil coordinate qn in [-1,1]^2, blended and
+// rotated into lens space. sensor / aperture in mm; rho <= 1 means the ray passes every element.
+void flarePoly(FlareZone z, int channel, vec2 qn, out vec2 sensor, out vec2 aperture, out float tau, out float rho) {
+  vec4 e0, e1;
+  float t0, t1;
+  flareEvalZone(z.i0, channel, qn, e0, t0);
+  flareEvalZone(z.i1, channel, qn, e1, t1);
+  vec4 e = mix(e0, e1, z.frac);
+  sensor = flareRot(e.xy, z.cosPhi, z.sinPhi);
+  aperture = flareRot(e.zw, z.cosPhi, z.sinPhi);
+  tau = mix(t0, t1, z.frac);
+  rho = mix(flareEvalMask(z.i0, qn), flareEvalMask(z.i1, qn), z.frac);
+}
+
+// Pupil point (lens space, mm) of normalised coordinate qn in the zone's box
+vec2 flarePupilPoint(FlareZone z, vec2 qn) {
+  vec2 p = vec2(mix(z.box.x, z.box.y, qn.x * 0.5 + 0.5), mix(z.box.z, z.box.w, qn.y * 0.5 + 0.5));
+  return flareRot(p, z.cosPhi, z.sinPhi);
+}
+
+// Sun-disk blur: columns of d(sensor)/d(light direction) in lens space (mm per rad).
+// Multiply by the sun's angular radius for mm per unit sun-disk offset.
+mat2 flareSunJ(FlareZone z, int channel) {
+  int k = FLARE_OFS_SUNJ >> 2;
+  vec4 j = mix(flareTexel(k + z.i0 * 3 + channel), flareTexel(k + z.i1 * 3 + channel), z.frac);
+  return mat2(flareRot(j.xy, z.cosPhi, z.sinPhi), flareRot(j.zw, z.cosPhi, z.sinPhi));
+}
+
+// Polygonal (blades >= 3) or circular iris of radius r (<= FLARE_IRIS_MAX_RADIUS), aperture point a in mm
+bool flareIrisOK(vec2 a, float r, float blades) {
+  float len = length(a);
+  if (len > r) return false;
+  if (blades < 3.0) return true;
+  float sector = 6.2831853 / blades;
+  float ang = atan(a.y, a.x);
+  float rel = ang - sector * floor(ang / sector) - 0.5 * sector;
+  return len * cos(rel) <= r * cos(0.5 * sector);
+}
+
+// Lens surface k: [z, radius, semi-aperture, is iris], [n R, n G, n B, coating lambda0 nm]
+vec4 flareLensA(int k) { return flareTexel((FLARE_OFS_LENS >> 2) + k * 2); }
+vec4 flareLensB(int k) { return flareTexel((FLARE_OFS_LENS >> 2) + k * 2 + 1); }
+// Ghost g step i (0 = count): bits 0-7 surface, bit 8 reversed, bit 9 reflect
+int flareStep(int g, int i) { return int(flareFloat(FLARE_OFS_STEPS + g * FLARE_STEP_STRIDE + i) + 0.5); }
+`;
+}
+
+// Download helpers
+function downloadBlob(data, filename, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// One zip for a shader pack: data texture + GLSL (accessors and the compute rasterizer) + passes
+function exportFlareFiles(M, degree, precision, lensName, settings) {
+  const name = (lensName || 'lens').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'lens';
+  const pack = buildFlarePack(M, degree, precision, name, settings);
+  downloadBlob(makeZip(pack.files.map(([path, data]) => ['shaders/' + path, data])), `${name}_flare_${precision}.zip`, 'application/zip');
+  return pack;
+}

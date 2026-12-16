@@ -1,0 +1,1727 @@
+// ===========================================================================
+// exportRaster.js — GLSL 4.30 compute port of the sparse-grid gather rasterizer (shaders.js:
+// gv, nodeBuild, primBuild, binCount, binScan, binFill, gather) for shader packs, plus the
+// pass stubs, a shaders.properties snippet and a store-only zip writer for the bundle.
+// The passes read the exported data texture (exportFit.js) instead of the lab's buffers.
+// ===========================================================================
+
+const flareLevelSize = (N, l) => (N + (1 << l) - 1) >> l;
+function flareNumLevels(N) {
+  let l = 0;
+  while (flareLevelSize(N, l) > 1) l++;
+  return l;
+}
+function flareNodesPerGrid(N) {
+  let o = 0;
+  for (let k = 1; k <= flareNumLevels(N); k++) o += flareLevelSize(N, k) ** 2;
+  return o;
+}
+// workgroups (x, y) for a 1D index of `threads` threads in groups of 64 (the lab's layout)
+function flareWg64(threads) {
+  const n = Math.max(1, Math.ceil(threads / 64));
+  const gx = Math.min(n, 65535);
+  return [gx, Math.ceil(n / gx)];
+}
+
+// s: { grid, sunMode, sunScale, irisRadius, blades, exposure, visLevel, maxWidth, maxHeight }
+function flareRasterConfig(M, s) {
+  const N = s.grid | 0, G = M.NUM_GHOSTS;
+  const sunMode = s.sunScale > 0 ? s.sunMode | 0 : 0;
+  const sun = sunMode > 0;
+  const maxW = s.maxWidth || 3840, maxH = s.maxHeight || 2160;
+  const maxTiles = Math.ceil(maxW / GATHER_TILE) * Math.ceil(maxH / GATHER_TILE);
+  const numTris = G * 3 * N * N * 2;
+  const primCap = Math.min(numTris, 1 << 18);
+  const tileListCap = 1 << 22;
+  const ctlList = 1, ctlTC = 4 * Math.ceil((1 + G) / 4), ctlTO = ctlTC + 2 * maxTiles + 1;
+  const ctlSize = ctlTO + maxTiles + 1;
+  const buffers = [
+    ['FLARE_SSBO_CTL', 'ghost count, ghost list, tile counters, tile offsets (uint)', ctlSize * 4],
+    ['FLARE_SSBO_VERTS', 'grid vertices (5 vec4 each)', G * 3 * (N + 1) ** 2 * VERT_VEC4 * 16],
+    ['FLARE_SSBO_NODES', 'sun-blur energy pyramid (2 vec4 per node)', sun ? G * 3 * flareNodesPerGrid(N) * 32 : 16],
+    ['FLARE_SSBO_PRIMS', 'primitive records (12 vec4 each)', primCap * 12 * 16],
+    ['FLARE_SSBO_TILES', 'primitive ids per tile (uint)', tileListCap * 4],
+  ];
+  const passes = [
+    ['cull', 'FLARE_PASS_CULL', [1, 1], 'pick the visible ghosts, clear the tile counters'],
+    ['vertices', 'FLARE_PASS_GV', flareWg64(G * 3 * (N + 1) ** 2), 'grid vertices from the polynomial fit'],
+  ];
+  if (sun) {
+    for (let l = 1; l <= flareNumLevels(N); l++) {
+      passes.push([`pyramid level ${l}`, `FLARE_PASS_NODES\n#define FLARE_LEVEL ${l}`, flareWg64(G * 3 * flareLevelSize(N, l) ** 2), 'sun-blur energy pyramid']);
+    }
+  }
+  passes.push(
+    ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records'],
+    ['bin count', 'FLARE_PASS_BINCOUNT', flareWg64(Math.min(numTris, primCap)), 'primitives per tile'],
+    ['bin scan', 'FLARE_PASS_BINSCAN', [1, 1], 'prefix sum of the tile counts'],
+    ['bin fill', 'FLARE_PASS_BINFILL', flareWg64(Math.min(numTris, primCap)), 'tile lists'],
+    ['gather', 'FLARE_PASS_GATHER', [Math.ceil(maxW / GATHER_TILE), Math.ceil(maxH / GATHER_TILE)], 'one workgroup per 16 x 16 tile writes the flare image'],
+  );
+  return { N, G, sunMode, sun, maxW, maxH, maxTiles, numTris, primCap, tileListCap, ctlList, ctlTC, ctlTO, buffers, passes, s };
+}
+
+function flareRasterGlsl(M, cfg) {
+  const s = cfg.s;
+  const bufDefs = cfg.buffers.map(([def], i) => `#define ${def} ${i}`).join('\n');
+  return `// ===========================================================================
+// Lens flare: sparse-grid gather rasterizer (GLSL 4.30 compute), ported from the Lens flare
+// ghost lab. Include from the pass stubs, which define one FLARE_PASS_* each. Needs
+// flare_data.glsl and its data texture.
+//
+// Every frame, in order (a memory barrier between passes):
+//   cull -> vertices -> [pyramid levels 1..L, sun blur only] -> primitives -> bin count
+//   -> bin scan -> bin fill -> gather
+// gather writes every pixel of FLARE_IMAGE (rgba16f, screen size): the flare in linear
+// units, already multiplied by FLARE_INTENSITY and the horizon fade. The lab displays
+// 1 - exp(-(scene + flare)); add it to your HDR colour before tonemapping.
+//
+// Model: ${M.NUM_GHOSTS} ghosts, grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
+// ===========================================================================
+#ifndef FLARE_RASTER_GLSL
+#define FLARE_RASTER_GLSL
+
+// ---- Fixed by the export (dispatch sizes and buffer sizes depend on them: export again to change)
+#define FLARE_GRID ${cfg.N}u              // grid cells per side
+#define FLARE_SUN_MODE ${cfg.sunMode}           // 0 = point sun, 1 = blur from offset evaluations, 2 = fitted blur
+#define FLARE_MAX_WIDTH ${cfg.maxW}u        // largest supported screen; above it the flare is skipped
+#define FLARE_MAX_HEIGHT ${cfg.maxH}u
+#define FLARE_MAX_TILES ${cfg.maxTiles}u
+#define FLARE_PRIM_CAP ${cfg.primCap}u
+#define FLARE_TILE_LIST_CAP ${cfg.tileListCap}u
+#define FLARE_CTL_LIST ${cfg.ctlList}u
+#define FLARE_CTL_TC ${cfg.ctlTC}u
+#define FLARE_CTL_TO ${cfg.ctlTO}u
+
+// ---- Free to change
+#define FLARE_SUN_SCALE ${glslFloat(s.sunScale)}       // sun angular size multiplier
+#define FLARE_IRIS_RADIUS ${glslFloat(s.irisRadius)}     // mm (at most FLARE_IRIS_MAX_RADIUS)
+#define FLARE_BLADES ${glslFloat(s.blades)}          // iris blades (< 3 = circular)
+#define FLARE_INTENSITY ${glslFloat(s.exposure)}  // output scale (the lab's exposure)
+#define FLARE_VIS_LEVEL ${glslFloat(s.visLevel)}  // skip ghosts whose brightest zone stays below this output level
+${bufDefs}
+#ifndef FLARE_IMAGE
+#define FLARE_IMAGE flareImg
+#endif
+
+#include "/lib/flare/flare_data.glsl"
+
+layout(std430, binding = FLARE_SSBO_CTL) buffer FlareCtlBuffer { uint ctl[]; };
+layout(std430, binding = FLARE_SSBO_VERTS) buffer FlareVertBuffer { vec4 verts[]; };
+layout(std430, binding = FLARE_SSBO_NODES) buffer FlareNodeBuffer { vec4 nodes[]; };
+layout(std430, binding = FLARE_SSBO_PRIMS) buffer FlarePrimBuffer { vec4 prims[]; };
+layout(std430, binding = FLARE_SSBO_TILES) buffer FlareTileBuffer { uint tileList[]; };
+
+uniform vec3 sunPosition;        // view space
+uniform vec3 upPosition;         // view space
+uniform mat4 gbufferProjection;
+uniform float viewWidth;
+uniform float viewHeight;
+
+#define WG_BARRIER memoryBarrierShared(); barrier();
+
+const uint TILE = 16u;
+const uint GATHER_BATCH = 64u;
+const uint TRI_VEC4 = 12u;
+const uint VERT_VEC4 = ${VERT_VEC4}u;
+const float SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
+const float SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
+const float SPLAT_RIM = ${glslFloat(SPLAT_RIM)};    // splat soft-rim width, in point spacings
+const bool SUN = FLARE_SUN_MODE > 0;
+
+// ---- Per-frame parameters, derived from the game's uniforms
+vec3 fL;          // light direction, lens space
+float fSunR;      // sun angular radius (rad)
+float fW, fH;     // image size (pixels)
+float fK;         // sensor mm -> pixels, from the game's field of view
+float fFade;      // horizon fade
+float fEnergy;    // energy multiplier
+
+void flareSetup() {
+  vec3 sv = normalize(sunPosition);
+  fL = -sv;   // lens space: x, y mirrored, z towards the sensor
+  fSunR = FLARE_SUN_ANGULAR_RADIUS * FLARE_SUN_SCALE;
+  fW = viewWidth;
+  fH = viewHeight;
+  // same angular scale as the game's projection, so the ghosts line up with the sun
+  fK = gbufferProjection[0][0] * viewWidth * 0.5 / FLARE_FOCAL_LENGTH;
+  fFade = smoothstep(-0.03, 0.03, dot(sv, normalize(upPosition)));
+  fEnergy = fFade * FLARE_INTENSITY;
+}
+
+uvec2 numTiles() {
+  return uvec2((uint(fW) + TILE - 1u) / TILE, (uint(fH) + TILE - 1u) / TILE);
+}
+
+bool screenOK() {
+  uvec2 nt = numTiles();
+  return nt.x * nt.y <= FLARE_MAX_TILES;
+}
+
+uint flatIndex() {
+  return gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+}
+
+bool irisOK(vec2 a) {
+  return flareIrisOK(a, FLARE_IRIS_RADIUS, FLARE_BLADES);
+}
+
+// Signed distance to the iris edge in aperture units (positive inside) and its gradient
+vec3 irisSdf(vec2 a) {
+  float r = max(length(a), 1.0e-6);
+  if (FLARE_BLADES < 3.0) {
+    return vec3(FLARE_IRIS_RADIUS - r, -a / r);
+  }
+  float sector = 6.2831853 / FLARE_BLADES;
+  float angle = atan(a.y, a.x);
+  float centre = sector * (floor(angle / sector) + 0.5);
+  vec2 n = vec2(cos(centre), sin(centre));
+  return vec3(FLARE_IRIS_RADIUS * cos(0.5 * sector) - dot(a, n), -n);
+}
+
+// First tangent of the frame used to offset a unit direction inside a cone; the second is cross(L, T1)
+vec3 diskFrameT1(vec3 L) {
+  vec3 upRef = abs(L.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+  return normalize(cross(L, upRef));
+}
+
+vec2 toPixel(vec2 s) {
+  return vec2(fW * 0.5 - s.x * fK, fH * 0.5 + s.y * fK);
+}
+
+// ---- Polynomial vertex -------------------------------------------------------------------
+struct TraceResult {
+  bool ok;
+  vec2 s;      // sensor hit (mm)
+  vec2 a;      // iris plane crossing (mm)
+  float rho;   // <= 1 when the ray passes every element
+  float tau;   // transmitted fraction
+};
+
+TraceResult polyTrace(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
+  TraceResult res = TraceResult(false, vec2(0.0), vec2(0.0), 0.0, 0.0);
+  FlareZone zi = flareLookup(int(ghostIdx), L);
+  if (!zi.ok) {
+    return res;
+  }
+  vec2 p = flareRot(origin, zi.cosPhi, -zi.sinPhi);
+  vec4 bb = zi.box;
+  vec2 qn = vec2((2.0 * p.x - bb.x - bb.y) / (bb.y - bb.x), (2.0 * p.y - bb.z - bb.w) / (bb.w - bb.z));
+  flarePoly(zi, int(channel), qn, res.s, res.a, res.tau, res.rho);
+  res.ok = true;
+  return res;
+}
+
+// ---- Sun-blur energy pyramid ---------------------------------------------------------------
+struct Node {
+  vec2 c;
+  float e;
+  float r;
+  vec4 J;
+};
+
+Node zeroNode() {
+  return Node(vec2(0.0), 0.0, 0.0, vec4(0.0));
+}
+
+uint levelSize(uint N, uint l) {
+  return (N + (1u << l) - 1u) >> l;
+}
+
+uint numLevels(uint N) {
+  uint l = 0u;
+  while (levelSize(N, l) > 1u) {
+    l++;
+  }
+  return l;
+}
+
+// nodes of levels >= 1 before level l
+uint levelOffset(uint N, uint l) {
+  uint o = 0u;
+  for (uint k = 1u; k < l; k++) {
+    uint n = levelSize(N, k);
+    o += n * n;
+  }
+  return o;
+}
+
+uint nodesPerGrid(uint N) {
+  return levelOffset(N, numLevels(N) + 1u);
+}
+
+// smallest semi-axis of the ellipse {J u, |u| <= 1}
+float minAxis(vec4 J) {
+  float a = dot(J.xy, J.xy) + dot(J.zw, J.zw);
+  float d = J.x * J.w - J.y * J.z;
+  return sqrt(max(0.5 * (a - sqrt(max(a * a - 4.0 * d * d, 0.0))), 0.0));
+}
+
+Node leafNode(uint base, uint vps, uint ci, uint cj) {
+  Node nd = zeroNode();
+  uint i0 = base + cj * vps + ci;
+  uint idx[4] = uint[4](i0, i0 + 1u, i0 + vps + 1u, i0 + vps);
+  vec2 q[4];
+  float w[4];
+  bool ok[4];
+  float area = 0.0;
+  vec4 ds = vec4(0.0);
+  float nds = 0.0;
+  for (uint k = 0u; k < 4u; k++) {
+    uint o = idx[k] * VERT_VEC4;
+    vec4 v1 = verts[o + 1u];
+    ok[k] = v1.z > 0.5;
+    q[k] = vec2(0.0);
+    w[k] = 0.0;
+    if (ok[k]) {
+      vec4 v0 = verts[o];
+      q[k] = toPixel(v0.xy);
+      w[k] = (v1.x <= 1.0 && irisOK(v0.zw)) ? max(v1.y, 0.0) : 0.0;
+      area = v1.w;
+      ds += verts[o + 2u];
+      nds += 1.0;
+    }
+  }
+  vec2 ce = vec2(0.0);
+  vec2 lo = vec2(1.0e9);
+  vec2 hi = vec2(-1.0e9);
+  for (uint tri = 0u; tri < 2u; tri++) {
+    uint ib = 1u + tri;
+    uint ic = 2u + tri;
+    if (!(ok[0] && ok[ib] && ok[ic])) {
+      continue;
+    }
+    float ws = w[0] + w[ib] + w[ic];
+    float et = area * fEnergy * ws / 3.0;
+    lo = min(lo, min(q[0], min(q[ib], q[ic])));
+    hi = max(hi, max(q[0], max(q[ib], q[ic])));
+    if (et > 0.0) {
+      ce += (w[0] * q[0] + w[ib] * q[ib] + w[ic] * q[ic]) / ws * et;
+      nd.e += et;
+    }
+  }
+  if (nd.e > 0.0) {
+    nd.c = ce / nd.e;
+    nd.r = length(max(abs(lo - nd.c), abs(hi - nd.c)));
+    ds /= nds;
+    nd.J = vec4(-ds.x, ds.y, -ds.z, ds.w) * fK;
+  }
+  return nd;
+}
+
+Node loadNode(uint k) {
+  vec4 a = nodes[k * 2u];
+  return Node(a.xy, a.z, a.w, nodes[k * 2u + 1u]);
+}
+
+// ---- Primitive records (TRI_VEC4 vec4, pixel space; a plane is (d/dx, d/dy, value at 0)) -----
+//   area triangles (mode 0)
+//     r0: bounding box (incl. sun reach)   r1: w0 plane, w1.dx      r2: w1.dy, w1.c, channel, mode
+//     r3: rho plane, density scale         r4: tau plane, -         r5: ap.x plane, ap.y.dx
+//     r6: ap.y.dy, ap.y.c, unclipped, clip free
+//     (sun) r7: Wj0, Wj1   r8: d(rho)/du, d(ap.x)/du   r9: d(ap.y)/du, m0, m1
+//           r10: tau at the corners   r11: -, -, m2, blur minor semi-axis (boundary triangles)
+//   point splats (mode 1)
+//     r0: bounding box   r1: centroid, energy, ellipse area (0 = tent filter)
+//     r2: rim width (pixels), -, channel, mode   r3: rho, ap, soft edge width (u units)
+//     r4: J^-1 (rows)    r8: d(rho)/du, d(ap.x)/du   r9: d(ap.y)/du, -, -
+struct Tri {
+  bool ok;
+  vec4 r[12];
+};
+
+Tri makeTri() {
+  Tri t;
+  t.ok = false;
+  for (int k = 0; k < 12; k++) {
+    t.r[k] = vec4(0.0);
+  }
+  return t;
+}
+
+// plane through three values at the triangle corners, from the barycentric planes
+vec3 attrPlane(vec3 v, vec3 e0, vec3 e1) {
+  vec3 e2 = vec3(-e0.x - e1.x, -e0.y - e1.y, 1.0 - e0.z - e1.z);
+  return v.x * e0 + v.y * e1 + v.z * e2;
+}
+
+// Soft rim of a splat: 1 inside, 0 outside, a smooth step of width ew (in |u|) across the edge
+float rimProfile(float d, float ew) {
+  float t = clamp((1.0 - d) / ew + 0.5, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+// Ellipse c + J u (|u| <= 1, J columns c1, c2 in pixels) as a point-splat record
+bool pointRecord(inout Tri t, vec2 c, float energy, vec2 c1, vec2 c2, float spacing) {
+  float detJ = c1.x * c2.y - c1.y * c2.x;
+  float ell = 3.14159265 * abs(detJ);
+  vec2 ext = vec2(1.0);
+  float ew = 1.0;
+  if (SUN && ell >= 1.0) {
+    t.r[4] = vec4(c2.y, -c2.x, -c1.y, c1.x) / detJ;
+    ew = min(SPLAT_RIM * max(spacing, 1.0) / max(minAxis(vec4(c1, c2)), 1.0e-3), 2.0);
+    ext = vec2(length(vec2(c1.x, c2.x)), length(vec2(c1.y, c2.y))) * (1.0 + 0.5 * ew);
+  } else {
+    ell = 0.0;
+  }
+  // the soft rim integrates to more than the disk: normalise so the splat carries its energy
+  float ra = 1.0 - 0.5 * ew;
+  float rb = 1.0 + 0.5 * ew;
+  float r0 = max(ra, 0.0);
+  float rimArea = r0 * r0;
+  float dr = (rb - r0) / 16.0;
+  for (uint k = 0u; k < 16u; k++) {
+    float r = r0 + (float(k) + 0.5) * dr;
+    rimArea += rimProfile(r, ew) * 2.0 * r * dr;
+  }
+  t.r[1] = vec4(c, energy / (ell > 0.0 ? rimArea : 1.0), ell);
+  t.r[2] = vec4(ell > 0.0 ? ew * minAxis(vec4(c1, c2)) : 0.0, 0.0, t.r[2].z, 1.0);
+  t.r[3].w = ew;
+  vec2 lo = c - ext;
+  vec2 hi = c + ext;
+  t.r[0] = vec4(lo, hi);
+  return !(hi.x < 0.0 || hi.y < 0.0 || lo.x >= fW || lo.y >= fH);
+}
+
+// Point-splat record for a pyramid node (its clipping is already in the energy)
+bool nodeRecord(inout Tri t, Node nd, uint channel) {
+  t.r[2].z = float(channel);
+  t.r[3] = vec4(-1.0e9, 0.0, 0.0, 0.0);
+  return pointRecord(t, nd.c, nd.e, nd.J.xy, nd.J.zw, 2.0 * nd.r);
+}
+
+// mean area, relative to the triangle, of a triangle whose blurred edges are shifted by a sun offset
+float wedgeGain(float G) {
+  if (G <= 1.0) {
+    return 1.0 + 0.25 * G * G;
+  }
+  float c = 1.0 / G;
+  float s = sqrt(max(1.0 - c * c, 0.0));
+  float a = asin(c) + 1.5707963;
+  float i0 = c * s + a;
+  float i1 = -(2.0 / 3.0) * s * s * s;
+  float i2 = 0.25 * (c * (2.0 * c * c - 1.0) * s + a);
+  return (i0 - 2.0 * G * i1 + G * G * i2) * 0.318309886;
+}
+
+// Is the cell drawn as triangles (not as a pyramid splat, and not empty)? Mirrors buildTri.
+bool cellIsTriangles(uint gs, uint base, uint vps, uint N, uint ci, uint cj) {
+  uint npg = nodesPerGrid(N);
+  for (uint l = numLevels(N); l >= 1u; l--) {
+    uint n = levelSize(N, l);
+    Node nd = loadNode(gs * npg + levelOffset(N, l) + (cj >> l) * n + (ci >> l));
+    if (nd.e <= 0.0 || nd.r <= SUN_LOD_K * minAxis(nd.J)) {
+      return false;
+    }
+  }
+  Node leaf = leafNode(base, vps, ci, cj);
+  return !(leaf.e > 0.0 && leaf.r <= SUN_LOD_K * minAxis(leaf.J));
+}
+
+// Sun blur classification of one triangle of cell (ci, cj): bits 0-2 = edge k is outer,
+// bit 3 = boundary triangle (an outer edge, or thinner than its blur)
+uint triInfo(uint gs, uint base, uint vps, uint N, uint ci, uint cj, uint tri) {
+  uint ia = cj * vps + ci;
+  uint ib = ia + 1u;
+  uint ic = ia + vps + 1u;
+  if (tri == 1u) {
+    ib = ic;
+    ic = ia + vps;
+  }
+  uint oa = (base + ia) * VERT_VEC4;
+  uint ob = (base + ib) * VERT_VEC4;
+  uint oc = (base + ic) * VERT_VEC4;
+  vec2 qs[3] = vec2[3](toPixel(verts[oa].xy), toPixel(verts[ob].xy), toPixel(verts[oc].xy));
+  vec4 sj = (verts[oa + 2u] + verts[ob + 2u] + verts[oc + 2u]) / 3.0;
+  vec2 c1 = vec2(-sj.x, sj.y) * fK;
+  vec2 c2 = vec2(-sj.z, sj.w) * fK;
+  float det = (qs[1].x - qs[0].x) * (qs[2].y - qs[0].y) - (qs[1].y - qs[0].y) * (qs[2].x - qs[0].x);
+  uint info = 0u;
+  if (abs(det) < 1.0e-6) {
+    info = 8u;
+  } else {
+    vec2 g0 = vec2(qs[1].y - qs[2].y, qs[2].x - qs[1].x) / det;
+    vec2 g1 = vec2(qs[2].y - qs[0].y, qs[0].x - qs[2].x) / det;
+    vec2 g2 = -g0 - g1;
+    vec2 W0 = vec2(dot(g0, c1), dot(g0, c2));
+    vec2 W1 = vec2(dot(g1, c1), dot(g1, c2));
+    vec2 W2 = vec2(dot(g2, c1), dot(g2, c2));
+    if (max(dot(W0, W0), max(dot(W1, W1), dot(W2, W2))) > SLIVER_T * SLIVER_T) {
+      info = 8u;
+    }
+  }
+  int i = int(ci);
+  int j = int(cj);
+  ivec2 nbCell[3];
+  ivec2 nbOpp[3];
+  if (tri == 0u) {
+    nbCell = ivec2[3](ivec2(i + 1, j), ivec2(i, j), ivec2(i, j - 1));
+    nbOpp = ivec2[3](ivec2(i + 2, j + 1), ivec2(i, j + 1), ivec2(i, j - 1));
+  } else {
+    nbCell = ivec2[3](ivec2(i, j + 1), ivec2(i - 1, j), ivec2(i, j));
+    nbOpp = ivec2[3](ivec2(i + 1, j + 2), ivec2(i - 1, j), ivec2(i + 1, j));
+  }
+  int Ni = int(N);
+  for (uint k = 0u; k < 3u; k++) {
+    ivec2 nc = nbCell[k];
+    ivec2 nv = nbOpp[k];
+    bool inner = nc.x >= 0 && nc.y >= 0 && nc.x < Ni && nc.y < Ni;
+    if (inner) {
+      inner = nv.x >= 0 && nv.y >= 0 && nv.x <= Ni && nv.y <= Ni;
+    }
+    uint vo = 0u;
+    if (inner) {
+      vo = (base + uint(nv.y) * vps + uint(nv.x)) * VERT_VEC4;
+      inner = verts[vo + 1u].z > 0.5;
+    }
+    if (inner) {
+      // folded when both opposite vertices lie on the same side of the shared edge
+      vec2 ea = qs[(k + 1u) % 3u];
+      vec2 eb = qs[(k + 2u) % 3u];
+      vec2 qn = toPixel(verts[vo].xy);
+      vec2 e = eb - ea;
+      float sOwn = e.x * (qs[k].y - ea.y) - e.y * (qs[k].x - ea.x);
+      float sNb = e.x * (qn.y - ea.y) - e.y * (qn.x - ea.x);
+      inner = sOwn * sNb < 0.0;
+    }
+    if (inner && (nc.x != i || nc.y != j)) {
+      inner = cellIsTriangles(gs, base, vps, N, uint(nc.x), uint(nc.y));
+    }
+    if (!inner) {
+      info |= (1u << k) | 8u;
+    }
+  }
+  return info;
+}
+
+// triId -> (ghost slot, channel, cell, triangle)
+Tri buildTri(uint triId) {
+  Tri t = makeTri();
+
+  uint gridN = FLARE_GRID;
+  uint vertsPerSide = gridN + 1u;
+  uint vertsPerGrid = vertsPerSide * vertsPerSide;
+  uint triIdx = triId % 2u;
+  uint r1 = triId / 2u;
+  uint cellIdx = r1 % (gridN * gridN);
+  uint r2 = r1 / (gridN * gridN);
+  uint channel = r2 % 3u;
+
+  uint ci = cellIdx % gridN;
+  uint cj = cellIdx / gridN;
+  uint ia = cj * vertsPerSide + ci;
+  uint ib = cj * vertsPerSide + ci + 1u;
+  uint ic = (cj + 1u) * vertsPerSide + ci + 1u;
+  if (triIdx == 1u) {
+    ib = ic;
+    ic = (cj + 1u) * vertsPerSide + ci;
+  }
+  uint base = r2 * vertsPerGrid;
+
+  // Sun blur level of detail: the first pyramid node (from the top) that is small compared
+  // with its blur represents all cells below it, emitted once by its first triangle
+  if (SUN) {
+    uint npg = nodesPerGrid(gridN);
+    for (uint l = numLevels(gridN); l >= 1u; l--) {
+      uint n = levelSize(gridN, l);
+      Node nd = loadNode(r2 * npg + levelOffset(gridN, l) + (cj >> l) * n + (ci >> l));
+      if (nd.e <= 0.0) {
+        return t;
+      }
+      if (nd.r <= SUN_LOD_K * minAxis(nd.J)) {
+        uint mask = (1u << l) - 1u;
+        if (triIdx == 0u && (ci & mask) == 0u && (cj & mask) == 0u && nodeRecord(t, nd, channel)) {
+          t.ok = true;
+        }
+        return t;
+      }
+    }
+    Node leaf = leafNode(base, vertsPerSide, ci, cj);
+    if (leaf.e > 0.0 && leaf.r <= SUN_LOD_K * minAxis(leaf.J)) {
+      if (triIdx == 0u && nodeRecord(t, leaf, channel)) {
+        t.ok = true;
+      }
+      return t;
+    }
+  }
+
+  uint va = (base + ia) * VERT_VEC4;
+  uint vb = (base + ib) * VERT_VEC4;
+  uint vc = (base + ic) * VERT_VEC4;
+  vec4 a0 = verts[va];
+  vec4 b0 = verts[va + 1u];
+  vec4 a1 = verts[vb];
+  vec4 b1 = verts[vb + 1u];
+  vec4 a2 = verts[vc];
+  vec4 b2 = verts[vc + 1u];
+  if (b0.z < 0.5 || b1.z < 0.5 || b2.z < 0.5) {
+    return t;
+  }
+  vec3 tauV = vec3(b0.y, b1.y, b2.y);
+  if (max(tauV.x, max(tauV.y, tauV.z)) <= 0.0) {
+    return t;
+  }
+
+  float W = fW;
+  float H = fH;
+  float K = fK;
+  vec2 q0 = toPixel(a0.xy);
+  vec2 q1 = toPixel(a1.xy);
+  vec2 q2 = toPixel(a2.xy);
+  float det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
+  float triArea = abs(det) * 0.5;
+  vec2 bbMin = min(q0, min(q1, q2));
+  vec2 bbMax = max(q0, max(q1, q2));
+  if (bbMax.x - bbMin.x > 2.0 * W || bbMax.y - bbMin.y > 2.0 * H) {
+    return t;
+  }
+
+  // Sun-disk derivatives (pixel space; sensor x is mirrored, y flipped), averaged over the triangle
+  bool sun = SUN;
+  vec2 c1 = vec2(0.0);
+  vec2 c2 = vec2(0.0);
+  vec2 dRho = vec2(0.0);
+  vec2 dAp1 = vec2(0.0);
+  vec2 dAp2 = vec2(0.0);
+  if (sun) {
+    vec4 sd = (verts[va + 2u] + verts[vb + 2u] + verts[vc + 2u]) / 3.0;
+    c1 = vec2(-sd.x, sd.y) * K;
+    c2 = vec2(-sd.z, sd.w) * K;
+    vec4 f = (verts[va + 3u] + verts[vb + 3u] + verts[vc + 3u]) / 3.0;
+    dAp1 = f.xy;
+    dAp2 = f.zw;
+    dRho = ((verts[va + 4u] + verts[vb + 4u] + verts[vc + 4u]) / 3.0).xy;
+  }
+  float reach = sqrt(dot(c1, c1) + dot(c2, c2));   // bound of |J u| for |u| <= 1
+
+  // Every corner (hence the whole triangle) is outside the lens for every sun offset
+  vec3 rhoV = vec3(b0.x, b1.x, b2.x);
+  if (min(rhoV.x, min(rhoV.y, rhoV.z)) - length(dRho) > 1.0) {
+    return t;
+  }
+
+  float edge = max(max(length(q1 - q0), length(q2 - q1)), length(q0 - q2));
+  bool pointMode = triArea < 1.0;
+  vec2 lo;
+  vec2 hi;
+  vec2 apc[3] = vec2[3](a0.zw, a1.zw, a2.zw);
+
+  if (pointMode) {
+    // tent filter at the centroid, or (sun) the ellipse c + J u, |u| <= 1
+    vec3 third = vec3(1.0 / 3.0);
+    t.r[2].z = float(channel);
+    t.r[3] = vec4(dot(rhoV, third), (a0.zw + a1.zw + a2.zw) / 3.0, 0.0);
+    if (!pointRecord(t, (q0 + q1 + q2) / 3.0, dot(tauV, third) * b0.w * fEnergy, c1, c2, edge)) {
+      return t;
+    }
+    lo = t.r[0].xy;
+    hi = t.r[0].zw;
+  } else {
+    // barycentric planes w_i(p) = g_i . p + h_i
+    vec2 g0 = vec2(q1.y - q2.y, q2.x - q1.x) / det;
+    vec2 g1 = vec2(q2.y - q0.y, q0.x - q2.x) / det;
+    vec3 e0 = vec3(g0, (q1.x * q2.y - q1.y * q2.x) / det);
+    vec3 e1 = vec3(g1, (q2.x * q0.y - q2.y * q0.x) / det);
+    vec3 rhoP = attrPlane(rhoV, e0, e1);
+    vec3 tauP = attrPlane(tauV, e0, e1);
+    vec3 apxP = attrPlane(vec3(a0.z, a1.z, a2.z), e0, e1);
+    vec3 apyP = attrPlane(vec3(a0.w, a1.w, a2.w), e0, e1);
+    t.r[1] = vec4(e0, e1.x);
+    t.r[2] = vec4(e1.y, e1.z, float(channel), 0.0);
+    t.r[3] = vec4(rhoP, b0.w * fEnergy / triArea);
+    t.r[4] = vec4(tauP, 0.0);
+    t.r[5] = vec4(apxP, apyP.x);
+    // r6.z = 1: no clipping anywhere in the triangle (rho is linear and the iris convex)
+    bool unclipped = max(rhoV.x, max(rhoV.y, rhoV.z)) <= 1.0 && irisOK(a0.zw) && irisOK(a1.zw) && irisOK(a2.zw);
+    t.r[6] = vec4(apyP.yz, (unclipped && !sun) ? 1.0 : 0.0, 0.0);
+    lo = bbMin;
+    hi = bbMax;
+    if (sun) {
+      // w_i(p - J u) = w_i(p) - Wj_i . u ; attr(p - J u) + dAttr . u = attr(p) + (dAttr - grad . J) . u
+      vec2 Wj0 = vec2(dot(g0, c1), dot(g0, c2));
+      vec2 Wj1 = vec2(dot(g1, c1), dot(g1, c2));
+      t.r[7] = vec4(Wj0, Wj1);
+      vec2 rhoU = dRho - vec2(dot(rhoP.xy, c1), dot(rhoP.xy, c2));
+      vec2 apUx = vec2(dAp1.x, dAp2.x) - vec2(dot(apxP.xy, c1), dot(apxP.xy, c2));
+      vec2 apUy = vec2(dAp1.y, dAp2.y) - vec2(dot(apyP.xy, c1), dot(apyP.xy, c2));
+      t.r[8] = vec4(rhoU, apUx);
+
+      // Boundary triangles blur all three edges (a translation); others blur the edges they
+      // share with a boundary triangle, so both sides of every edge move together
+      int i = int(ci);
+      int j = int(cj);
+      ivec2 nbCell[3];
+      if (triIdx == 0u) {
+        nbCell = ivec2[3](ivec2(i + 1, j), ivec2(i, j), ivec2(i, j - 1));
+      } else {
+        nbCell = ivec2[3](ivec2(i, j + 1), ivec2(i - 1, j), ivec2(i, j));
+      }
+      vec2 Ws[3] = vec2[3](Wj0, Wj1, -Wj0 - Wj1);
+      vec3 mAll = vec3(length(Ws[0]), length(Ws[1]), length(Ws[2]));
+      vec3 m = vec3(0.0);
+      uint info = triInfo(r2, base, vertsPerSide, gridN, ci, cj, triIdx);
+      bool boundary = (info & 8u) != 0u;
+      if (boundary) {
+        // small, unclipped for every sun offset: draw it as a soft splat
+        vec2 cen = (q0 + q1 + q2) / 3.0;
+        float rad = sqrt(max(dot(q0 - cen, q0 - cen), max(dot(q1 - cen, q1 - cen), dot(q2 - cen, q2 - cen))));
+        bool clear = rad <= SUN_LOD_K * minAxis(vec4(c1, c2)) && max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0;
+        for (uint k = 0u; k < 3u && clear; k++) {
+          vec3 g = irisSdf(apc[k]);
+          clear = g.x >= length(g.y * apUx + g.z * apUy);
+        }
+        if (clear) {
+          Tri sp = makeTri();
+          sp.r[2].z = float(channel);
+          sp.r[3] = vec4(-1.0e9, 0.0, 0.0, 0.0);
+          if (pointRecord(sp, cen, dot(tauV, vec3(1.0 / 3.0)) * b0.w * fEnergy, c1, c2, 2.0 * rad)) {
+            sp.ok = true;
+          }
+          return sp;
+        }
+      }
+      if (boundary) {
+        m = mAll;
+      } else {
+        for (uint k = 0u; k < 3u; k++) {
+          ivec2 nc = nbCell[k];
+          if ((triInfo(r2, base, vertsPerSide, gridN, uint(nc.x), uint(nc.y), 1u - triIdx) & 8u) != 0u) {
+            m[k] = mAll[k];
+          }
+        }
+      }
+      if (boundary) {
+        lo = bbMin - vec2(reach);
+        hi = bbMax + vec2(reach);
+      } else if (any(greaterThan(m, vec3(0.0)))) {
+        // shifting some edges scales the triangle's mean energy by wedgeGain(|g|): divide it out
+        vec2 gsum = vec2(0.0);
+        for (uint k = 0u; k < 3u; k++) {
+          if (m[k] > 0.0) {
+            gsum += Ws[k];
+          }
+        }
+        t.r[3].w /= wedgeGain(length(gsum));
+        // corners of {w >= -m}: every pixel the shifted triangle can reach
+        vec2 v0 = q0 * (1.0 + m.y + m.z) - m.y * q1 - m.z * q2;
+        vec2 v1 = q1 * (1.0 + m.x + m.z) - m.x * q0 - m.z * q2;
+        vec2 v2 = q2 * (1.0 + m.x + m.y) - m.x * q0 - m.y * q1;
+        lo = min(v0, min(v1, v2));
+        hi = max(v0, max(v1, v2));
+      }
+      t.r[9] = vec4(apUy, m.xy);
+      t.r[10] = vec4(tauV, 0.0);
+      t.r[11] = vec4(0.0, 0.0, m.z, boundary ? minAxis(vec4(c1, c2)) : 0.0);
+      // r6.w = 1: no clipping for any sun offset anywhere in the triangle
+      bool clipFree = max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0;
+      for (uint k = 0u; k < 3u && clipFree; k++) {
+        vec3 g = irisSdf(apc[k]);
+        clipFree = g.x >= length(g.y * apUx + g.z * apUy);
+      }
+      t.r[6].w = clipFree ? 1.0 : 0.0;
+      if (min(rhoV.x, min(rhoV.y, rhoV.z)) - length(rhoU) > 1.0) {
+        return t;
+      }
+    }
+  }
+  if (pointMode && sun) {
+    t.r[8] = vec4(dRho, dAp1.x, dAp2.x);
+    t.r[9] = vec4(dAp1.y, dAp2.y, 0.0, 0.0);
+  }
+
+  if (hi.x < 0.0 || hi.y < 0.0 || lo.x >= W || lo.y >= H) {
+    return t;
+  }
+  t.r[0] = vec4(lo, hi);
+  t.ok = true;
+  return t;
+}
+
+uint primCount() {
+  uvec2 nt = numTiles();
+  return min(ctl[FLARE_CTL_TC + 2u * nt.x * nt.y], FLARE_PRIM_CAP);
+}
+
+ivec4 primTileRange(uint p) {
+  vec4 bb = prims[p * TRI_VEC4];
+  ivec2 nt = ivec2(numTiles());
+  ivec2 lo = clamp(ivec2(floor(bb.xy / float(TILE))), ivec2(0), nt - ivec2(1));
+  ivec2 hi = clamp(ivec2(floor(bb.zw / float(TILE))), ivec2(0), nt - ivec2(1));
+  return ivec4(lo, hi);
+}
+
+// Conservative triangle / tile overlap: every edge, pushed out by the sun reach, must reach the tile
+bool tileOverlaps(uint p, int tx, int ty) {
+  uint o = p * TRI_VEC4;
+  vec4 r1 = prims[o + 1u];
+  vec4 r2 = prims[o + 2u];
+  if (r2.w > 0.5) {
+    return true;
+  }
+  float half_ = float(TILE) * 0.5;
+  vec2 centre = vec2(float(tx), float(ty)) * float(TILE) + vec2(half_);
+  vec3 e0 = r1.xyz;
+  vec3 e1 = vec3(r1.w, r2.xy);
+  vec3 e2 = vec3(-e0.x - e1.x, -e0.y - e1.y, 1.0 - e0.z - e1.z);
+  vec3 es[3] = vec3[3](e0, e1, e2);
+  vec3 ms = vec3(prims[o + 9u].zw, prims[o + 11u].z);
+  for (uint i = 0u; i < 3u; i++) {
+    vec3 e = es[i];
+    if (dot(e.xy, centre) + e.z + (abs(e.x) + abs(e.y)) * half_ + ms[i] < 0.0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+uint numTris() {
+  return FLARE_GRID * FLARE_GRID * 2u * ctl[0] * 3u;
+}
+
+// ============================================================================================
+// Passes
+// ============================================================================================
+#ifdef FLARE_PASS_CULL
+// Visible ghosts (zone valid, can reach the image, bright enough) and cleared tile counters
+layout(local_size_x = 256) in;
+void main() {
+  flareSetup();
+  uint li = gl_LocalInvocationIndex;
+  if (!screenOK()) {
+    if (li == 0u) {
+      ctl[0] = 0u;
+    }
+    return;
+  }
+  uvec2 nt = numTiles();
+  uint T = nt.x * nt.y;
+  for (uint i = li; i < 2u * T + 1u; i += 256u) {
+    ctl[FLARE_CTL_TC + i] = 0u;
+  }
+  if (li != 0u) {
+    return;
+  }
+  uint n = 0u;
+  float theta = acos(clamp(fL.z, -1.0, 1.0));
+  if (fEnergy > 0.0 && theta - fSunR < FLARE_D_THETA * float(FLARE_NUM_ZONES - 1)) {
+    int lo = clamp(int(floor((theta - fSunR) / FLARE_D_THETA)), 0, FLARE_NUM_ZONES - 2);
+    int hi = min(FLARE_NUM_ZONES - 2, int(floor((theta + fSunR) / FLARE_D_THETA)));
+    float sensorR = 0.5 * length(vec2(fW, fH)) / fK;
+    float minScore = FLARE_VIS_LEVEL > 0.0 ? -log(1.0 - FLARE_VIS_LEVEL) / FLARE_INTENSITY * fK * fK / max(fFade, 1.0e-6) : 0.0;
+    int zt = FLARE_OFS_ZONES >> 2;
+    for (int g = 0; g < FLARE_NUM_GHOSTS; g++) {
+      for (int m = lo; m <= hi; m++) {
+        vec4 z0 = flareTexel(zt + (g * FLARE_NUM_ZONES + m) * 2 + 1);   // valid, rMin, score, flux
+        vec4 z1 = flareTexel(zt + (g * FLARE_NUM_ZONES + m + 1) * 2 + 1);
+        if (z0.x < 0.5 || z1.x < 0.5) {
+          continue;
+        }
+        if (0.9 * min(z0.y, z1.y) - 1.0 > sensorR || max(z0.z, z1.z) < minScore) {
+          continue;
+        }
+        ctl[FLARE_CTL_LIST + n] = uint(g);
+        n++;
+        break;
+      }
+    }
+  }
+  ctl[0] = n;
+}
+#endif
+
+#ifdef FLARE_PASS_GV
+// One thread per (ghost slot, channel, grid vertex)
+layout(local_size_x = 64) in;
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint gridN = FLARE_GRID;
+  uint vertsPerSide = gridN + 1u;
+  uint vertsPerGrid = vertsPerSide * vertsPerSide;
+  uint idx = flatIndex();
+  if (idx >= vertsPerGrid * ctl[0] * 3u) {
+    return;
+  }
+  uint vIdx = idx % vertsPerGrid;
+  uint rem = idx / vertsPerGrid;
+  uint channel = rem % 3u;
+  uint ghostSlot = rem / 3u;
+  uint ghostIdx = ctl[FLARE_CTL_LIST + ghostSlot];
+
+  uint outBase = ((ghostSlot * 3u + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
+  verts[outBase + 1u] = vec4(0.0);   // invalid unless evaluated below
+
+  vec3 L = normalize(fL);
+  FlareZone zi = flareLookup(int(ghostIdx), L);
+  if (!zi.ok) {
+    return;
+  }
+  vec4 bb = zi.box;
+  vec2 p = vec2(mix(bb.x, bb.y, float(vIdx % vertsPerSide) / float(gridN)),
+                mix(bb.z, bb.w, float(vIdx / vertsPerSide) / float(gridN)));
+  vec2 origin = flareRot(p, zi.cosPhi, zi.sinPhi);
+  TraceResult res = polyTrace(ghostIdx, channel, origin, L);
+  if (!res.ok) {
+    return;
+  }
+  // a cell is split into two triangles, each carrying half of the cell's pupil area
+  float triPupilArea = 0.5 * (bb.y - bb.x) * (bb.w - bb.z) / float(gridN * gridN);
+  verts[outBase] = vec4(res.s, res.a);
+  verts[outBase + 1u] = vec4(res.rho, res.tau, 1.0, triPupilArea);
+#if FLARE_SUN_MODE == 2
+  // fitted blur: the ghost moves rigidly by J u per unit sun offset u
+  mat2 J = flareSunJ(zi, int(channel)) * fSunR;
+  verts[outBase + 2u] = vec4(J[0], J[1]);
+  verts[outBase + 3u] = vec4(0.0);
+  verts[outBase + 4u] = vec4(0.0);
+#elif FLARE_SUN_MODE == 1
+  // derivatives from two evaluations one sun radius away along orthogonal tangents
+  vec3 T1 = diskFrameT1(L);
+  vec3 T2 = cross(L, T1);
+  TraceResult t1 = polyTrace(ghostIdx, channel, origin, normalize(L + T1 * fSunR));
+  TraceResult t2 = polyTrace(ghostIdx, channel, origin, normalize(L + T2 * fSunR));
+  vec4 ds = vec4(0.0);
+  vec4 da = vec4(0.0);
+  vec4 dr = vec4(0.0);
+  if (t1.ok) {
+    ds.xy = t1.s - res.s;
+    da.xy = t1.a - res.a;
+    dr.x = t1.rho - res.rho;
+  }
+  if (t2.ok) {
+    ds.zw = t2.s - res.s;
+    da.zw = t2.a - res.a;
+    dr.y = t2.rho - res.rho;
+  }
+  verts[outBase + 2u] = ds;
+  verts[outBase + 3u] = da;
+  verts[outBase + 4u] = dr;
+#endif
+}
+#endif
+
+#ifdef FLARE_PASS_NODES
+// Pyramid level FLARE_LEVEL from level FLARE_LEVEL - 1 (level 0 = cells, computed on the fly)
+layout(local_size_x = 64) in;
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint N = FLARE_GRID;
+  uint l = uint(FLARE_LEVEL);
+  uint n = levelSize(N, l);
+  uint idx = flatIndex();
+  if (idx >= n * n * ctl[0] * 3u) {
+    return;
+  }
+  uint gs = idx / (n * n);
+  uint rem = idx % (n * n);
+  uint ni = rem % n;
+  uint nj = rem / n;
+  uint npg = nodesPerGrid(N);
+  uint vps = N + 1u;
+  uint base = gs * vps * vps;
+  uint nc = levelSize(N, l - 1u);
+  uint childBase = gs * npg + levelOffset(N, l - 1u);
+
+  Node ch[4];
+  for (uint k = 0u; k < 4u; k++) {
+    ch[k] = zeroNode();
+    uint ci = 2u * ni + (k & 1u);
+    uint cj = 2u * nj + (k >> 1u);
+    if (ci >= nc || cj >= nc) {
+      continue;
+    }
+    if (l == 1u) {
+      ch[k] = leafNode(base, vps, ci, cj);
+    } else {
+      ch[k] = loadNode(childBase + cj * nc + ci);
+    }
+  }
+  float e = 0.0;
+  vec2 ce = vec2(0.0);
+  vec4 je = vec4(0.0);
+  for (uint k = 0u; k < 4u; k++) {
+    e += ch[k].e;
+    ce += ch[k].c * ch[k].e;
+    je += ch[k].J * ch[k].e;
+  }
+  Node nd = zeroNode();
+  if (e > 0.0) {
+    nd.e = e;
+    nd.c = ce / e;
+    nd.J = je / e;
+    for (uint k = 0u; k < 4u; k++) {
+      if (ch[k].e > 0.0) {
+        nd.r = max(nd.r, length(ch[k].c - nd.c) + ch[k].r);
+      }
+    }
+  }
+  uint k = gs * npg + levelOffset(N, l) + nj * n + ni;
+  nodes[k * 2u] = vec4(nd.c, nd.e, nd.r);
+  nodes[k * 2u + 1u] = nd.J;
+}
+#endif
+
+#ifdef FLARE_PASS_PRIMS
+// Build each primitive record once and append it to the compact list
+layout(local_size_x = 64) in;
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint idx = flatIndex();
+  if (idx >= numTris()) {
+    return;
+  }
+  Tri t = buildTri(idx);
+  if (!t.ok) {
+    return;
+  }
+  uvec2 nt = numTiles();
+  uint p = atomicAdd(ctl[FLARE_CTL_TC + 2u * nt.x * nt.y], 1u);
+  if (p >= FLARE_PRIM_CAP) {
+    return;
+  }
+  for (uint k = 0u; k < TRI_VEC4; k++) {
+    prims[p * TRI_VEC4 + k] = t.r[k];
+  }
+}
+#endif
+
+#ifdef FLARE_PASS_BINCOUNT
+// Primitives per tile
+layout(local_size_x = 64) in;
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint idx = flatIndex();
+  if (idx >= primCount()) {
+    return;
+  }
+  ivec4 tr = primTileRange(idx);
+  int ntx = int(numTiles().x);
+  for (int ty = tr.y; ty <= tr.w; ty++) {
+    for (int tx = tr.x; tx <= tr.z; tx++) {
+      if (tileOverlaps(idx, tx, ty)) {
+        atomicAdd(ctl[FLARE_CTL_TC + uint(ty * ntx + tx)], 1u);
+      }
+    }
+  }
+}
+#endif
+
+#ifdef FLARE_PASS_BINSCAN
+// Exclusive prefix sum of the tile counts (one workgroup)
+layout(local_size_x = 256) in;
+shared uint sScan[256];
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint li = gl_LocalInvocationIndex;
+  uvec2 nt = numTiles();
+  uint T = nt.x * nt.y;
+  uint per = (T + 255u) / 256u;
+  uint s0 = min(li * per, T);
+  uint s1 = min(s0 + per, T);
+  uint sum = 0u;
+  for (uint i = s0; i < s1; i++) {
+    sum += ctl[FLARE_CTL_TC + i];
+  }
+  sScan[li] = sum;
+  WG_BARRIER
+  for (uint off = 1u; off < 256u; off <<= 1u) {
+    uint v = sScan[li];
+    if (li >= off) {
+      v += sScan[li - off];
+    }
+    WG_BARRIER
+    sScan[li] = v;
+    WG_BARRIER
+  }
+  uint run = li > 0u ? sScan[li - 1u] : 0u;
+  for (uint i = s0; i < s1; i++) {
+    ctl[FLARE_CTL_TO + i] = run;
+    run += ctl[FLARE_CTL_TC + i];
+  }
+  if (li == 255u) {
+    ctl[FLARE_CTL_TO + T] = sScan[255];
+  }
+}
+#endif
+
+#ifdef FLARE_PASS_BINFILL
+// Primitive ids into their tiles' lists
+layout(local_size_x = 64) in;
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint idx = flatIndex();
+  if (idx >= primCount()) {
+    return;
+  }
+  ivec4 tr = primTileRange(idx);
+  uvec2 nt = numTiles();
+  uint T = nt.x * nt.y;
+  for (int ty = tr.y; ty <= tr.w; ty++) {
+    for (int tx = tr.x; tx <= tr.z; tx++) {
+      if (!tileOverlaps(idx, tx, ty)) {
+        continue;
+      }
+      uint tile = uint(ty) * nt.x + uint(tx);
+      uint pos = ctl[FLARE_CTL_TO + tile] + atomicAdd(ctl[FLARE_CTL_TC + T + tile], 1u);
+      if (pos < FLARE_TILE_LIST_CAP) {
+        tileList[pos] = idx;
+      }
+    }
+  }
+}
+#endif
+
+#ifdef FLARE_PASS_GATHER
+// One workgroup per 16 x 16 tile, one thread per pixel
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba16f) uniform writeonly image2D FLARE_IMAGE;
+
+shared vec4 sTri[768];        // GATHER_BATCH * TRI_VEC4
+shared uvec2 sRange;
+shared uint sPlane[9];        // f32 bits; per channel: value at the tile centre, d/dx, d/dy
+shared vec4 sLat[25];
+shared uint sCoarseN;
+shared uint sCoarseIdx[64];
+const float LATTICE_MIN_RIM = 8.0;
+const float LATTICE_MIN_BLUR = 2.0;
+const uint BAND_THREADS = 32u;
+const uint NUM_BANDS = TILE * TILE / BAND_THREADS;
+shared uint sBandN[NUM_BANDS];
+shared uint sBand[NUM_BANDS * GATHER_BATCH];
+shared uint sLatA[75];        // lattice sums (f32 bits), 25 points x 3 channels
+
+// float adds on workgroup memory (compare-exchange)
+void latAdd(uint i, float v) {
+  uint old = sLatA[i];
+  for (;;) {
+    uint r = atomicCompSwap(sLatA[i], old, floatBitsToUint(uintBitsToFloat(old) + v));
+    if (r == old) {
+      break;
+    }
+    old = r;
+  }
+}
+
+void planeAdd(uint i, float v) {
+  uint old = sPlane[i];
+  for (;;) {
+    uint r = atomicCompSwap(sPlane[i], old, floatBitsToUint(uintBitsToFloat(old) + v));
+    if (r == old) {
+      break;
+    }
+    old = r;
+  }
+}
+
+// Fraction of the unit disk {u} on the side n.u <= d of a line
+float diskFraction(float d, vec2 n) {
+  float len = length(n);
+  if (len < 1.0e-6) {
+    return d >= 0.0 ? 1.0 : 0.0;
+  }
+  float x = clamp(d / len, -1.0, 1.0);
+  return 1.0 - (acos(x) - x * sqrt(1.0 - x * x)) * 0.318309886;
+}
+
+// Signed area of (unit disk) n (triangle origin, a, b)
+float diskSector(vec2 a, vec2 b) {
+  return 0.5 * atan(a.x * b.y - a.y * b.x, dot(a, b));
+}
+
+float diskEdgeArea(vec2 a, vec2 b) {
+  vec2 d = b - a;
+  float A = dot(d, d);
+  if (A < 1.0e-12) {
+    return 0.0;
+  }
+  float B = dot(a, d);
+  float disc = B * B - A * (dot(a, a) - 1.0);
+  if (disc <= 0.0) {
+    return diskSector(a, b);
+  }
+  float sq = sqrt(disc);
+  float t1 = clamp((-B - sq) / A, 0.0, 1.0);
+  float t2 = clamp((-B + sq) / A, 0.0, 1.0);
+  vec2 p1 = a + d * t1;
+  vec2 p2 = a + d * t2;
+  return diskSector(a, p1) + 0.5 * (p1.x * p2.y - p1.y * p2.x) + diskSector(p2, b);
+}
+
+// Fraction of the sun disk for which the pixel is covered and passes the clipping
+float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apUy, bool translated, bool clipFree) {
+  vec2 cn[5];
+  float cd[5];
+  uint na = 0u;
+  vec2 Ws[3] = vec2[3](r7.xy, r7.zw, -r7.xy - r7.zw);
+  for (uint i = 0u; i < 3u; i++) {
+    if (w[i] < m[i]) {
+      cn[na] = Ws[i];
+      cd[na] = w[i];
+      na++;
+    }
+  }
+  uint ne = na;
+  if (!clipFree) {
+    float rl = length(r8.xy);
+    if (1.0 - rho <= -rl) {
+      return 0.0;
+    }
+    if (1.0 - rho < rl) {
+      cn[na] = r8.xy;
+      cd[na] = 1.0 - rho;
+      na++;
+    }
+    vec3 g = irisSdf(ap);
+    vec2 irisN = -(g.y * r8.zw + g.z * apUy);
+    float il = length(irisN);
+    if (g.x <= -il) {
+      return 0.0;
+    }
+    if (g.x < il) {
+      cn[na] = irisN;
+      cd[na] = g.x;
+      na++;
+    }
+  }
+  if (na == 0u) {
+    return 1.0;
+  }
+  if (na == 1u) {
+    return diskFraction(cd[0], cn[0]);
+  }
+  vec2 poly[24];   // two halves: the clipper reads one and writes the other
+  uint n = 4u;
+  uint k0 = 0u;
+  uint src = 0u;
+  float det = Ws[1].x * Ws[2].y - Ws[1].y * Ws[2].x;
+  if (translated && ne >= 2u && abs(det) > 1.0e-8) {
+    vec2 v0 = vec2(w.y * Ws[2].y - w.z * Ws[1].y, Ws[1].x * w.z - Ws[2].x * w.y) / det;
+    vec2 v1 = vec2(w.z * Ws[0].y - w.x * Ws[2].y, Ws[2].x * w.x - Ws[0].x * w.z) / det;
+    vec2 v2 = vec2(w.x * Ws[1].y - w.y * Ws[0].y, Ws[0].x * w.y - Ws[1].x * w.x) / det;
+    if (na == ne) {
+      float a = diskEdgeArea(v0, v1) + diskEdgeArea(v1, v2) + diskEdgeArea(v2, v0);
+      return clamp(abs(a) * 0.318309886, 0.0, 1.0);
+    }
+    poly[0] = v0;
+    poly[1] = v1;
+    poly[2] = v2;
+    n = 3u;
+    k0 = ne;
+  } else {
+    poly[0] = vec2(-1.0, -1.0);
+    poly[1] = vec2(1.0, -1.0);
+    poly[2] = vec2(1.0, 1.0);
+    poly[3] = vec2(-1.0, 1.0);
+  }
+  for (uint k = k0; k < na; k++) {
+    // keep the part with cn . u <= cd (Sutherland-Hodgman)
+    vec2 nrm = cn[k];
+    float d = cd[k];
+    if (n == 0u || dot(nrm, nrm) < 1.0e-12) {
+      if (d < 0.0) {
+        n = 0u;
+      }
+      continue;
+    }
+    uint dst = 12u - src;
+    uint m = 0u;
+    for (uint i = 0u; i < n; i++) {
+      vec2 a = poly[src + i];
+      vec2 b = poly[src + (i + 1u) % n];
+      float da = dot(nrm, a) - d;
+      float db = dot(nrm, b) - d;
+      if (da <= 0.0) {
+        poly[dst + m] = a;
+        m++;
+      }
+      if ((da <= 0.0) != (db <= 0.0)) {
+        poly[dst + m] = a + (b - a) * (da / (da - db));
+        m++;
+      }
+    }
+    src = dst;
+    n = m;
+  }
+  float area = 0.0;
+  for (uint i = 0u; i < n; i++) {
+    area += diskEdgeArea(poly[src + i], poly[src + (i + 1u) % n]);
+  }
+  return clamp(abs(area) * 0.318309886, 0.0, 1.0);
+}
+
+// Energy of primitive k into the pixel centred at p
+float shadeTri(uint k, vec2 p) {
+  uint o = k * TRI_VEC4;
+  float mode = sTri[o + 2u].w;
+
+  if (mode > 0.5) {
+    vec4 r1 = sTri[o + 1u];
+    vec4 r3 = sTri[o + 3u];
+    vec2 ap = r3.yz;
+    if (r1.w <= 0.0) {
+      vec2 d = abs(r1.xy - p);
+      float w = max(0.0, 1.0 - d.x) * max(0.0, 1.0 - d.y);
+      if (w <= 0.0 || r3.x > 1.0 || !irisOK(ap)) {
+        return 0.0;
+      }
+      return r1.z * w;
+    }
+    vec4 Ji = sTri[o + 4u];
+    vec2 d = p - r1.xy;
+    vec2 u = vec2(dot(Ji.xy, d), dot(Ji.zw, d));
+    float rim = rimProfile(length(u), r3.w);
+    if (rim <= 0.0) {
+      return 0.0;
+    }
+    vec4 r8 = sTri[o + 8u];
+    vec4 r9 = sTri[o + 9u];
+    if (r3.x + dot(r8.xy, u) > 1.0 || !irisOK(ap + vec2(dot(r8.zw, u), dot(r9.xy, u)))) {
+      return 0.0;
+    }
+    return r1.z / r1.w * rim;
+  }
+
+  vec4 r1 = sTri[o + 1u];
+  vec4 r2 = sTri[o + 2u];
+  vec3 ph = vec3(p, 1.0);
+  float w0 = dot(r1.xyz, ph);
+  float w1 = dot(vec3(r1.w, r2.xy), ph);
+  float w2 = 1.0 - w0 - w1;
+  vec4 r3 = sTri[o + 3u];
+  if (!SUN) {
+    if (min(w0, min(w1, w2)) < 0.0) {
+      return 0.0;
+    }
+    vec4 r4 = sTri[o + 4u];
+    float density = max(dot(r4.xyz, ph), 0.0) * r3.w;
+    vec4 r6 = sTri[o + 6u];
+    if (r6.z > 0.5) {
+      return density;
+    }
+    vec4 r5 = sTri[o + 5u];
+    float rho = dot(r3.xyz, ph);
+    vec2 ap = vec2(dot(r5.xyz, ph), dot(vec3(r5.w, r6.xy), ph));
+    if (rho > 1.0 || !irisOK(ap)) {
+      return 0.0;
+    }
+    return density;
+  }
+  // shared edges are sharp, outer ones are pushed out by m (their reach over the sun disk)
+  vec4 r9 = sTri[o + 9u];
+  vec3 w = vec3(w0, w1, w2);
+  vec3 m = vec3(r9.zw, sTri[o + 11u].z);
+  if (any(lessThan(w + m, vec3(0.0)))) {
+    return 0.0;
+  }
+  vec4 r6 = sTri[o + 6u];
+  bool clipFree = r6.w > 0.5;
+  if (clipFree && all(equal(m, vec3(0.0)))) {
+    return max(dot(sTri[o + 4u].xyz, ph), 0.0) * r3.w;
+  }
+  float rho = 0.0;
+  vec2 ap = vec2(0.0);
+  if (!clipFree) {
+    vec4 r5 = sTri[o + 5u];
+    rho = dot(r3.xyz, ph);
+    ap = vec2(dot(r5.xyz, ph), dot(vec3(r5.w, r6.xy), ph));
+  }
+  // density at the pixel clamped into the triangle (no extrapolation beyond blurred edges)
+  vec3 wc = max(w, vec3(0.0));
+  float tauIn = dot(wc, sTri[o + 10u].xyz) / max(wc.x + wc.y + wc.z, 1.0e-6);
+  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, sTri[o + 7u], rho, ap, sTri[o + 8u], r9.xy, sTri[o + 11u].w > 0.0, clipFree);
+}
+
+// Whole-tile fast path: (channel, value at the tile centre, d/dx, d/dy) or channel -1
+vec4 tilePlane(uint o, vec2 lo, vec2 hi) {
+  vec4 none = vec4(-1.0, 0.0, 0.0, 0.0);
+  vec4 r2 = sTri[o + 2u];
+  if (r2.z < 0.0) {
+    return none;
+  }
+  vec2 corners[4] = vec2[4](lo, vec2(hi.x, lo.y), hi, vec2(lo.x, hi.y));
+  vec2 centre = 0.5 * (lo + hi);
+
+  if (r2.w > 0.5) {
+    // splat: only blurred splats without per-pixel clipping (pyramid nodes)
+    vec4 r1 = sTri[o + 1u];
+    vec4 r3 = sTri[o + 3u];
+    if (r1.w <= 0.0 || r3.x > -1.0e8) {
+      return none;
+    }
+    vec4 Ji = sTri[o + 4u];
+    float plateau = 1.0 - 0.5 * r3.w;
+    for (uint k = 0u; k < 4u; k++) {
+      vec2 d = corners[k] - r1.xy;
+      vec2 u = vec2(dot(Ji.xy, d), dot(Ji.zw, d));
+      if (length(u) > plateau) {
+        return none;
+      }
+    }
+    return vec4(r2.z, r1.z / r1.w, 0.0, 0.0);
+  }
+
+  // area triangle: inside (for every sun offset) and unclipped at all four corners
+  vec4 r1 = sTri[o + 1u];
+  vec4 r3 = sTri[o + 3u];
+  vec4 r4 = sTri[o + 4u];
+  vec4 r5 = sTri[o + 5u];
+  vec4 r6 = sTri[o + 6u];
+  vec3 m = vec3(0.0);
+  vec4 r8 = vec4(0.0);
+  vec2 apUy = vec2(0.0);
+  if (SUN) {
+    vec4 r9 = sTri[o + 9u];
+    m = vec3(r9.zw, sTri[o + 11u].z);
+    r8 = sTri[o + 8u];
+    apUy = r9.xy;
+  }
+  for (uint k = 0u; k < 4u; k++) {
+    vec3 ph = vec3(corners[k], 1.0);
+    float w0 = dot(r1.xyz, ph);
+    float w1 = dot(vec3(r1.w, r2.xy), ph);
+    vec3 w = vec3(w0, w1, 1.0 - w0 - w1);
+    if (any(lessThan(w, m))) {
+      return none;
+    }
+    float rho = dot(r3.xyz, ph);
+    vec2 ap = vec2(dot(r5.xyz, ph), dot(vec3(r5.w, r6.xy), ph));
+    if (dot(r4.xyz, ph) < 0.0) {
+      return none;
+    }
+    if (SUN) {
+      vec3 g = irisSdf(ap);
+      vec2 irisN = -(g.y * r8.zw + g.z * apUy);
+      if (1.0 - rho < length(r8.xy) || g.x < length(irisN)) {
+        return none;
+      }
+    } else if (rho > 1.0 || !irisOK(ap)) {
+      return none;
+    }
+  }
+  float c = dot(r4.xyz, vec3(centre, 1.0)) * r3.w;
+  return vec4(r2.z, c, r4.x * r3.w, r4.y * r3.w);
+}
+
+void main() {
+  flareSetup();
+  uvec2 nt = numTiles();
+  uvec2 wid = gl_WorkGroupID.xy;
+  if (!screenOK() || wid.x >= nt.x || wid.y >= nt.y) {
+    return;   // the whole workgroup leaves together (dispatched for the largest screen)
+  }
+  uvec2 lid = gl_LocalInvocationID.xy;
+  uint li = gl_LocalInvocationIndex;
+  uint tile = wid.y * nt.x + wid.x;
+  if (li == 0u) {
+    sRange = uvec2(min(ctl[FLARE_CTL_TO + tile], FLARE_TILE_LIST_CAP), min(ctl[FLARE_CTL_TO + tile + 1u], FLARE_TILE_LIST_CAP));
+  }
+  if (li < 9u) {
+    sPlane[li] = 0u;
+  }
+  for (uint i = li; i < 75u; i += TILE * TILE) {
+    sLatA[i] = 0u;
+  }
+  WG_BARRIER
+  uvec2 range = sRange;
+  vec2 tileLo = vec2(wid * TILE);
+  vec2 tileHi = tileLo + vec2(float(TILE));
+
+  uvec2 px = wid * TILE + lid;
+  bool inside = px.x < uint(fW) && px.y < uint(fH);
+  vec2 p = vec2(px) + vec2(0.5);
+
+  vec3 col = vec3(0.0);
+  vec3 lat = vec3(0.0);
+  uint band = li / BAND_THREADS;
+  uint lane = li % BAND_THREADS;
+  uint recLen = SUN ? TRI_VEC4 : 7u;   // without sun blur only the first 7 vec4 are used
+  for (uint b = range.x; b < range.y; b += GATHER_BATCH) {
+    uint n = min(GATHER_BATCH, range.y - b);
+    if (li < NUM_BANDS) {
+      sBandN[li] = 0u;
+    }
+    if (li == 0u) {
+      sCoarseN = 0u;
+    }
+    // the whole workgroup copies the batch (coalesced)
+    for (uint e = li; e < n * recLen; e += TILE * TILE) {
+      uint k = e / recLen;
+      uint c = e - k * recLen;
+      sTri[k * TRI_VEC4 + c] = prims[tileList[b + k] * TRI_VEC4 + c];
+    }
+    WG_BARRIER
+    if (li < n) {
+      vec4 r2 = sTri[li * TRI_VEC4 + 2u];
+      // pixel centres span [lo + 0.5, hi - 0.5]
+      vec4 tp = tilePlane(li * TRI_VEC4, tileLo + vec2(0.5), tileHi - vec2(0.5));
+      bool perPixel = true;
+      if (tp.x >= 0.0) {
+        uint ch = uint(tp.x) * 3u;
+        planeAdd(ch, tp.y);
+        if (tp.z != 0.0 || tp.w != 0.0) {
+          planeAdd(ch + 1u, tp.z);
+          planeAdd(ch + 2u, tp.w);
+        }
+        perPixel = false;
+      } else if (SUN) {
+        bool smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
+        bool smoothTri = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 11u].w >= LATTICE_MIN_BLUR;
+        if (smoothSplat || smoothTri) {
+          sCoarseIdx[atomicAdd(sCoarseN, 1u)] = li;
+          perPixel = false;
+        }
+      }
+      if (perPixel) {
+        // list it for every band of rows (one warp each) whose pixel centres its box spans
+        vec4 bb = sTri[li * TRI_VEC4];
+        float x0 = max(ceil(bb.x - tileLo.x - 0.5), 0.0);
+        float x1 = min(floor(bb.z - tileLo.x - 0.5), float(TILE - 1u));
+        float y0 = max(ceil(bb.y - tileLo.y - 0.5), 0.0);
+        float y1 = min(floor(bb.w - tileLo.y - 0.5), float(TILE - 1u));
+        if (x0 <= x1 && y0 <= y1) {
+          uint rowsPerBand = BAND_THREADS / TILE;
+          for (uint bd = uint(y0) / rowsPerBand; bd <= uint(y1) / rowsPerBand; bd++) {
+            uint slot = atomicAdd(sBandN[bd], 1u);
+            sBand[bd * GATHER_BATCH + slot] = li;
+          }
+        }
+      }
+    }
+    WG_BARRIER
+    // smooth primitives on a 5 x 5 lattice: each warp takes every NUM_BANDS-th, 25 lanes each
+    if (lane < 25u && SUN) {
+      vec2 lp = tileLo + vec2(float(lane % 5u), float(lane / 5u)) * (float(TILE) * 0.25);
+      uint cnt = sCoarseN;
+      for (uint i = band; i < cnt; i += NUM_BANDS) {
+        uint k = sCoarseIdx[i];
+        vec4 bb = sTri[k * TRI_VEC4];
+        if (lp.x < bb.x || lp.y < bb.y || lp.x > bb.z || lp.y > bb.w) {
+          continue;
+        }
+        uint ch = uint(sTri[k * TRI_VEC4 + 2u].z);
+        lat[ch] += shadeTri(k, lp);
+      }
+    }
+    if (inside) {
+      uint cnt = sBandN[band];
+      for (uint i = 0u; i < cnt; i++) {
+        uint k = sBand[band * GATHER_BATCH + i];
+        vec4 bb = sTri[k * TRI_VEC4];
+        if (p.x < bb.x || p.y < bb.y || p.x > bb.z || p.y > bb.w) {
+          continue;
+        }
+        uint ch = uint(sTri[k * TRI_VEC4 + 2u].z);
+        col[ch] += shadeTri(k, p);
+      }
+    }
+    WG_BARRIER
+  }
+
+  if (lane < 25u && SUN) {
+    for (uint c = 0u; c < 3u; c++) {
+      if (lat[c] != 0.0) {
+        latAdd(lane * 3u + c, lat[c]);
+      }
+    }
+  }
+  WG_BARRIER
+  if (li < 25u) {
+    sLat[li] = vec4(uintBitsToFloat(sLatA[li * 3u]), uintBitsToFloat(sLatA[li * 3u + 1u]), uintBitsToFloat(sLatA[li * 3u + 2u]), 0.0);
+  }
+  WG_BARRIER
+  vec2 lq = (p - tileLo) / (float(TILE) * 0.25);
+  uvec2 li0 = min(uvec2(lq), uvec2(3u));
+  vec2 lf = lq - vec2(li0);
+  vec3 l00 = sLat[li0.y * 5u + li0.x].xyz;
+  vec3 l10 = sLat[li0.y * 5u + li0.x + 1u].xyz;
+  vec3 l01 = sLat[(li0.y + 1u) * 5u + li0.x].xyz;
+  vec3 l11 = sLat[(li0.y + 1u) * 5u + li0.x + 1u].xyz;
+  col += mix(mix(l00, l10, lf.x), mix(l01, l11, lf.x), lf.y);
+  vec2 dc = p - 0.5 * (tileLo + tileHi);
+  for (uint c = 0u; c < 3u; c++) {
+    vec3 pl = vec3(uintBitsToFloat(sPlane[c * 3u]), uintBitsToFloat(sPlane[c * 3u + 1u]), uintBitsToFloat(sPlane[c * 3u + 2u]));
+    col[c] += max(pl.x + pl.y * dc.x + pl.z * dc.y, 0.0);
+  }
+
+  // every pixel is written every frame (y up in the image, as the game's buffers)
+  if (inside) {
+    imageStore(FLARE_IMAGE, ivec2(px.x, uint(fH) - 1u - px.y), vec4(col, 1.0));
+  }
+}
+#endif
+
+#endif
+`;
+}
+
+// One stub per pass, named as compute shaders of one Iris program (prepare.csh, prepare_a.csh, ...)
+function flareStubs(cfg, program = 'prepare') {
+  return cfg.passes.map(([label, def, [gx, gy], desc], i) => {
+    const file = i === 0 ? `${program}.csh` : `${program}_${String.fromCharCode(96 + i)}.csh`;
+    return [file, `#version 430
+// Lens flare pass ${i + 1}/${cfg.passes.length}: ${label} (${desc})
+#define ${def}
+const ivec3 workGroups = ivec3(${gx}, ${gy}, 1);
+#include "/lib/flare/flare_raster.glsl"
+`];
+  });
+}
+
+function flareProperties(cfg, texPath, tex) {
+  const type = tex.precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
+  const fmt = tex.precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
+  return `# Lens flare: merge into shaders.properties (Iris).
+# Model data (raw texture, NEAREST, read with texelFetch)
+customTexture.flareData = ${texPath} TEXTURE_2D ${fmt} ${tex.width} ${tex.height} RGBA ${type}
+
+# Flare image written by the gather pass; read it as the sampler flareTex
+image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true 1.0 1.0
+
+# Storage buffers (bytes); the binding indices are the FLARE_SSBO_* defines in lib/flare/flare_raster.glsl
+${cfg.buffers.map(([def, desc, bytes], i) => `# ${def}: ${desc}\nbufferObject.${i} = ${bytes}`).join('\n')}
+`;
+}
+
+function flareReadme(M, cfg, name, texPath) {
+  const mib = cfg.buffers.reduce((a, b) => a + b[2], 0) / 2 ** 20;
+  return `Lens flare for shader packs: ${name}
+Exported by the Lens flare ghost lab: ${M.NUM_GHOSTS} ghosts, grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
+
+Contents (paths relative to the pack's shaders/ folder)
+${[
+  [texPath, 'the model: fits, outlines, sun blur, lens (raw RGBA texture)'],
+  ['lib/flare/flare_data.glsl', 'texture layout and accessors (flareLookup, flarePoly, ...)'],
+  ['lib/flare/flare_data.json', 'the same layout as JSON'],
+  ['lib/flare/flare_raster.glsl', 'the rasterizer: every pass, selected by FLARE_PASS_*'],
+  ...flareStubs(cfg).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
+  ['flare_shaders.properties', 'lines to merge into shaders.properties'],
+].map(([f, d]) => '  ' + f.padEnd(34) + d).join('\n')}
+
+Requirements
+  * Iris with compute shaders and storage buffers (OpenGL 4.3). OptiFine has no storage buffers.
+  * The passes must run in the order given, with a memory barrier between them (Iris runs a
+    program's compute shaders in order: name.csh, name_a.csh, name_b.csh, ...). They are named
+    for the prepare program; rename them for another composite-style program if prepare
+    already has compute shaders (keep the order).
+  * About ${mib.toFixed(0)} MiB of storage buffers (sizes in flare_shaders.properties).
+  * Screens up to ${cfg.maxW} x ${cfg.maxH}; above that the flare is skipped.
+
+Using the result
+  The gather pass writes the flare for the whole screen into flareImg (read it as flareTex
+  in any later pass), y up like the game's buffers, in linear units already scaled by
+  FLARE_INTENSITY and the horizon fade. Add it to the HDR colour before tonemapping, e.g.
+    uniform sampler2D flareTex;
+    color.rgb += texelFetch(flareTex, ivec2(gl_FragCoord.xy), 0).rgb;
+  The lab displays 1 - exp(-(scene + flare)); scale FLARE_INTENSITY to your tonemapper.
+
+  Light direction and scale come from sunPosition, upPosition, gbufferProjection and the view
+  size, so the ghosts line up with the sun at any field of view. The flare does not know
+  about occlusion: to hide it behind terrain, multiply FLARE_INTENSITY (or fEnergy in
+  flareSetup) by a visibility factor, e.g. from the depth buffer at the sun's position.
+
+Settings (lib/flare/flare_raster.glsl)
+  Free to change: FLARE_SUN_SCALE, FLARE_IRIS_RADIUS (<= ${+M.LENS[M.IRIS_IDX][3].toFixed(3)} mm), FLARE_BLADES,
+  FLARE_INTENSITY, FLARE_VIS_LEVEL, FLARE_SSBO_* (with the bufferObject indices), FLARE_IMAGE.
+  Grid size, sun blur mode, screen limit and buffer sizes are fixed by the export (they set
+  the dispatch sizes in the .csh files): export again from the lab to change them.
+`;
+}
+
+// ---- Store-only zip ------------------------------------------------------------------------
+const flareCrcTable = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function flareCrc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = flareCrcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// files: [[path, string | ArrayBuffer | Uint8Array]] -> Blob
+function makeZip(files) {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const parts = [], central = [];
+  let offset = 0;
+  for (const [path, content] of files) {
+    const data = typeof content === 'string' ? enc.encode(content) : new Uint8Array(content);
+    const name = enc.encode(path);
+    const crc = flareCrc32(data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true);
+    lh.setUint16(4, 20, true);
+    lh.setUint16(6, 0x0800, true);      // UTF-8 names
+    lh.setUint16(8, 0, true);           // stored
+    lh.setUint16(10, dosTime, true);
+    lh.setUint16(12, dosDate, true);
+    lh.setUint32(14, crc, true);
+    lh.setUint32(18, data.length, true);
+    lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true);
+    parts.push(lh, name, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, 20, true);
+    ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0x0800, true);
+    ch.setUint16(12, dosTime, true);
+    ch.setUint16(14, dosDate, true);
+    ch.setUint32(16, crc, true);
+    ch.setUint32(20, data.length, true);
+    ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true);
+    ch.setUint32(42, offset, true);
+    central.push(ch, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cdSize = central.reduce((a, p) => a + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end], { type: 'application/zip' });
+}
+
+// Everything for a shader pack, as [path, content] pairs (paths relative to shaders/)
+function buildFlarePack(M, degree, precision, name, settings) {
+  const texPath = `flare/flare_data_${precision}.bin`;
+  const ex = buildFlareExport(M, degree, precision, name, texPath);
+  const cfg = flareRasterConfig(M, settings);
+  const files = [
+    [texPath, ex.bin],
+    ['lib/flare/flare_data.glsl', ex.glsl],
+    ['lib/flare/flare_data.json', ex.json],
+    ['lib/flare/flare_raster.glsl', flareRasterGlsl(M, cfg)],
+    ...flareStubs(cfg),
+    ['flare_shaders.properties', flareProperties(cfg, texPath, { precision, width: ex.width, height: ex.height })],
+    ['README.txt', flareReadme(M, cfg, name, texPath)],
+  ];
+  return { files, ex, cfg };
+}

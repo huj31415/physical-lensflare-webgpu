@@ -58,6 +58,9 @@ const COAT_MIN_INDEX = 1.38;    // MgF2, supplement: n1 = max(sqrt(n0*n2), 1.38)
 const COAT_LAMBDA0_NM = 550;    // quarter-wave design wavelength
 const COAT_SPREAD_NM = 40;      // per-surface variation so ghosts get different tints
 
+// Prevent ripples on rasterized ghosts
+const SPLAT_RIM = 1.5;     // splat soft-rim width, in point spacings (along the blur's minor axis)
+
 // ---- PBRT lens parsing -----------------------------------------------------
 function lensLabel(text, index) {
   const first = text.split('\n').map(l => l.trim()).find(l => l.startsWith('#')) || `lens ${index}`;

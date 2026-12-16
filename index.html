@@ -178,6 +178,10 @@
         <label><input type="checkbox" id="coat" checked> Coating</label>
       </div>
       <button id="bench">Benchmark both methods</button>
+      <div class="row">
+        <button id="exportFit">Export for shader pack</button>
+        <select id="exportPrec"><option value="f32" selected>f32</option><option value="f16">f16</option></select>
+      </div>
       <div id="info">Starting…</div>
       <br>
     </div>
@@ -185,6 +189,8 @@
   <script src="pbrtDat.js"></script>
   <script src="optics.js"></script>
   <script src="shaders.js"></script>
+  <script src="exportFit.js"></script>
+  <script src="exportRaster.js"></script>
   <script src="main.js"></script>
 </body>
 

@@ -536,6 +536,19 @@ $('lensFile').onchange = async e => {
   }
 };
 
+// Export the current fit (kept ghosts, current degree) and the compute rasterizer with the
+// current grid / sun / iris / exposure settings as a zip for a shader pack (exportRaster.js)
+const exportSettings = () => ({
+  grid: getVal('grid'), sunMode: getVal('sunmode'), sunScale: getVal('sun'),
+  irisRadius: getVal('iris'), blades: getVal('blades'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
+});
+$('exportFit').onclick = () => {
+  if (!M) return;
+  const name = lensLabel(pbrtDatStrings[lensIndex], lensIndex);
+  const { ex, cfg } = exportFlareFiles(M, getVal('deg'), $('exportPrec').value, name, exportSettings());
+  $('info').dataset.b = `\nExported ${M.NUM_GHOSTS} ghosts, degree ${getVal('deg')}, grid ${cfg.N}: ${ex.width} x ${ex.height} RGBA ${$('exportPrec').value} texture, ${cfg.passes.length} compute passes`;
+};
+
 // ---------------------------------------------------------------------------
 // WebGPU initialization
 // ---------------------------------------------------------------------------

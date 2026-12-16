@@ -565,7 +565,7 @@ const GATHER_BATCH = 64u;
 const TRI_VEC4 = 12u;
 const SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
 const SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
-const SPLAT_RIM = 1.5;     // splat soft-rim width, in point spacings (along the blur's minor axis)
+const SPLAT_RIM = ${SPLAT_RIM};     // splat soft-rim width, in point spacings (along the blur's minor axis)
 
 @group(0) @binding(9)  var<storage, read_write> tileCount: array<atomic<u32>>; // [0,T): triangles per tile, [T,2T): fill cursors
 @group(0) @binding(10) var<storage, read_write> tileOffset: array<u32>;        // exclusive prefix sum of the counts (T+1 entries)
