@@ -457,6 +457,25 @@ function sunJacobian(M, seq, c, px, py, theta) {
   return [jt[0], jt[1], jp[0], jp[1]];
 }
 
+// The Jacobian above is exact at one pupil point, but it is the derivative of a fold-prone map:
+// where the ghost's aperture-to-pupil mapping is nearly singular (a caustic of the pupil
+// mapping) the value at a single point can be hundreds of times the typical one, and a ghost
+// blurred by it smears across the sensor. The fitted blur applies one J to the whole ghost, so
+// take the component-wise median over a spread of the valid pupil points instead.
+const SUN_J_SAMPLES = 16;
+function robustSunJacobian(M, seq, c, cands, theta) {
+  if (!cands.length) return null;
+  const pick = [];
+  const step = Math.max(1, Math.floor(cands.length / SUN_J_SAMPLES));
+  for (let i = Math.floor(step / 2); i < cands.length && pick.length < SUN_J_SAMPLES; i += step) pick.push(cands[i]);
+  const Js = pick.map(([px, py]) => sunJacobian(M, seq, c, px, py, theta)).filter(Boolean);
+  if (!Js.length) return null;
+  return [0, 1, 2, 3].map(k => {
+    const v = Js.map(J => J[k]).sort((a, b) => a - b);
+    return v.length & 1 ? v[v.length >> 1] : 0.5 * (v[(v.length >> 1) - 1] + v[v.length >> 1]);
+  });
+}
+
 function fitZone(M, g, m) {
   const seq = M.GHOST_STEPS[g];
   const irisMax = M.LENS[M.IRIS_IDX][3];
@@ -495,7 +514,7 @@ function fitZone(M, g, m) {
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
   let rMin = 1e9, greenSamples = 0;
   for (let c = 0; c < 3; c++) {
-    let chief = null, chiefA = Infinity;   // valid sample closest to the iris centre
+    const jCands = [];   // valid samples inside the iris, where the blur Jacobian is sampled
     const A = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_TERMS));
     const Y = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_OUTPUTS));
     let count = 0, tauMax = 0;
@@ -519,14 +538,14 @@ function fitZone(M, g, m) {
         count++;
         if (r[4] <= 1) {
           const aR = Math.hypot(r[2], r[3]);
-          if (aR < chiefA) { chiefA = aR; chief = [px, py]; }
+          if (aR <= irisMax) jCands.push([px, py]);
           tauMax = Math.max(tauMax, r[5]);
           rMin = Math.min(rMin, Math.hypot(r[0], r[1]));
         }
       }
     }
     if (c === 1) greenSamples = count;
-    const J = chief && sunJacobian(M, seq, c, chief[0], chief[1], theta);
+    const J = robustSunJacobian(M, seq, c, jCands, theta);
     M.coefs.set(J || [0, 0, 0, 0], M.sunJBase + zoneIdx * SUN_J_FLOATS + c * 4);
 
     const ridge = 1e-6 * Math.max(count, 1);
