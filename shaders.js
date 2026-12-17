@@ -1763,6 +1763,15 @@ const LATTICE_MIN_BLUR = 2.0;   // boundary triangles: smallest blur semi-axis, 
 var<workgroup> sLat: array<vec4f, 25>;
 var<workgroup> sCoarseN: atomic<u32>;
 var<workgroup> sCoarseIdx: array<u32, 64>;
+// Very smooth primitives (rims / blurs of at least COARSE_MIN_* pixels) need only a 3 x 3 lattice (spacing
+// TILE / 2) with biquadratic interpolation, so a warp evaluates three of them at once (9 lanes each).
+// They fill sCoarseIdx from the top. Per batch the warps are split between the two lattices (a warp keeps
+// one lattice's sums in its register; it hands them over when its lattice changes).
+const COARSE_MIN_RIM = 32.0;
+const COARSE_MIN_BLUR = 12.0;
+var<workgroup> sCoarse3N: atomic<u32>;
+var<workgroup> sLat3: array<vec4f, 9>;
+var<workgroup> sLat3A: array<atomic<u32>, 27>;
 // Per-batch lists of the primitives each band of rows (one warp: BAND_THREADS pixels) must
 // evaluate, so a warp only walks the primitives that reach its rows
 const BAND_THREADS = 32u;
@@ -1779,6 +1788,31 @@ fn latAdd(i: u32, v: f32) {
       break;
     }
     old = r.old_value;
+  }
+}
+
+// A warp's lattice sums into the tile's: 5 x 5 (25 lanes) or 3 x 3 (27 lanes = 3 groups of 9)
+fn flushLat(lat: vec3f, lat5: bool, lane: u32) {
+  if (lat5 && lane < 25u) {
+    for (var c = 0u; c < 3u; c++) {
+      if (lat[c] != 0.0) {
+        latAdd(lane * 3u + c, lat[c]);
+      }
+    }
+  }
+  if (!lat5 && lane < 27u) {
+    for (var c = 0u; c < 3u; c++) {
+      if (lat[c] != 0.0) {
+        var old = atomicLoad(&sLat3A[(lane % 9u) * 3u + c]);
+        loop {
+          let r = atomicCompareExchangeWeak(&sLat3A[(lane % 9u) * 3u + c], old, bitcast<u32>(bitcast<f32>(old) + lat[c]));
+          if (r.exchanged) {
+            break;
+          }
+          old = r.old_value;
+        }
+      }
+    }
   }
 }
 
@@ -1829,6 +1863,9 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
   for (var i = li; i < 75u; i += TILE * TILE) {
     atomicStore(&sLatA[i], 0u);
   }
+  if (li < 27u) {
+    atomicStore(&sLat3A[li], 0u);
+  }
   let range = workgroupUniformLoad(&sRange);
   let tileLo = vec2f(wid.xy * TILE);
   let tileHi = tileLo + vec2f(f32(TILE));
@@ -1840,6 +1877,7 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
 
   var col = vec3f(0.0);
   var lat = vec3f(0.0);
+  var latIs5 = true;   // which lattice the sums in lat belong to
   let band = li / BAND_THREADS;
   let lane = li % BAND_THREADS;
   let EMPTY = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);
@@ -1857,6 +1895,7 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     }
     if (li == 0u) {
       atomicStore(&sCoarseN, 0u);
+      atomicStore(&sCoarse3N, 0u);
     }
     // the whole workgroup stores the batch (coalesced)
     storeRec(pre0, n, recLen, li, 0u);
@@ -1880,7 +1919,11 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
         let smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
         let smoothTri = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 11u].w >= LATTICE_MIN_BLUR;
         if (smoothSplat || smoothTri) {
-          sCoarseIdx[atomicAdd(&sCoarseN, 1u)] = li;
+          if (select(sTri[li * TRI_VEC4 + 11u].w >= COARSE_MIN_BLUR, r2.x >= COARSE_MIN_RIM, smoothSplat)) {
+            sCoarseIdx[63u - atomicAdd(&sCoarse3N, 1u)] = li;
+          } else {
+            sCoarseIdx[atomicAdd(&sCoarseN, 1u)] = li;
+          }
           perPixel = false;
         }
       }
@@ -1928,23 +1971,54 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     // lattice), then the primitives listed for its band of rows (every lane its own pixel).
     {
       var nL = 0u;
+      var lat5 = true;                // this warp evaluates the 5 x 5 lattice
+      var s0 = band;                  // position (in its lattice's primitives) of the first primitive of this lane
+      var pstep = NUM_BANDS;
+      var lim = select(0u, 0xFFFFFFFFu, lane < 25u);   // lanes past the lattice skip every primitive
+      var lp = tileLo + vec2f(f32(lane % 5u), f32(lane / 5u)) * (f32(TILE) * 0.25);
       if (P.g.z > 0.5) {
-        let cntC = atomicLoad(&sCoarseN);
-        if (cntC > band) {
-          nL = (cntC - band + NUM_BANDS - 1u) / NUM_BANDS;
+        let cnt5 = atomicLoad(&sCoarseN);
+        let cnt3 = atomicLoad(&sCoarse3N);
+        // split the warps so that both lattices take about the same number of iterations
+        let w5 = cnt5 * 3u + cnt3;
+        var a = (NUM_BANDS * 3u * cnt5 + w5 / 2u) / max(w5, 1u);
+        a = clamp(a, select(0u, 1u, cnt5 > 0u), select(NUM_BANDS, NUM_BANDS - 1u, cnt3 > 0u));
+        lat5 = band < a;
+        if (lat5) {
+          pstep = a;
+          lim = select(0u, cnt5, lane < 25u);
+          nL = select(0u, (cnt5 - band + a - 1u) / a, cnt5 > band);
+        } else {
+          let g3 = lane / 9u;
+          let pt3 = lane - g3 * 9u;
+          let ng = 3u * (NUM_BANDS - a);
+          s0 = (band - a) * 3u + g3;
+          pstep = ng;
+          lim = select(0u, cnt3, g3 < 3u);
+          lp = tileLo + vec2f(f32(pt3 % 3u), f32(pt3 / 3u)) * (f32(TILE) * 0.5);
+          nL = select(0u, (cnt3 - (band - a) * 3u + ng - 1u) / ng, cnt3 > (band - a) * 3u);
+        }
+        if (lat5 != latIs5) {
+          flushLat(lat, latIs5, lane);
+          lat = vec3f(0.0);
+          latIs5 = lat5;
         }
       }
+      let lbase = select(63u - s0, s0, lat5);
+      let lstep = select(0u - pstep, pstep, lat5);
       let nP = atomicLoad(&sBandN[band]);
-      let lp = tileLo + vec2f(f32(lane % 5u), f32(lane / 5u)) * (f32(TILE) * 0.25);
       for (var i = 0u; i < nL + nP; i++) {
         let isLat = i < nL;
-        if (select(!inside, lane >= 25u, isLat)) {
-          continue;
-        }
         var k: u32;
         if (isLat) {
-          k = sCoarseIdx[band + i * NUM_BANDS];
+          if (s0 + i * pstep >= lim) {
+            continue;
+          }
+          k = sCoarseIdx[lbase + i * lstep];
         } else {
+          if (!inside) {
+            continue;
+          }
           k = sBand[band * GATHER_BATCH + (i - nL)];
         }
         let q = select(p, lp, isLat);
@@ -1965,14 +2039,13 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     workgroupBarrier();
   }
 
-  if (lane < 25u && P.g.z > 0.5) {
-    for (var c = 0u; c < 3u; c++) {
-      if (lat[c] != 0.0) {
-        latAdd(lane * 3u + c, lat[c]);
-      }
-    }
+  if (P.g.z > 0.5) {
+    flushLat(lat, latIs5, lane);
   }
   workgroupBarrier();
+  if (li < 9u) {
+    sLat3[li] = vec4f(bitcast<f32>(atomicLoad(&sLat3A[li * 3u])), bitcast<f32>(atomicLoad(&sLat3A[li * 3u + 1u])), bitcast<f32>(atomicLoad(&sLat3A[li * 3u + 2u])), 0.0);
+  }
   if (li < 25u) {
     sLat[li] = vec4f(bitcast<f32>(atomicLoad(&sLatA[li * 3u])), bitcast<f32>(atomicLoad(&sLatA[li * 3u + 1u])), bitcast<f32>(atomicLoad(&sLatA[li * 3u + 2u])), 0.0);
   }
@@ -1985,6 +2058,13 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
   let l01 = sLat[(li0.y + 1u) * 5u + li0.x].xyz;
   let l11 = sLat[(li0.y + 1u) * 5u + li0.x + 1u].xyz;
   col += mix(mix(l00, l10, lf.x), mix(l01, l11, lf.x), lf.y);
+  // biquadratic interpolation of the 3 x 3 lattice (nodes at 0, 1/2, 1 of the tile)
+  let uq = lq * 0.25;
+  let wx = vec3f((1.0 - uq.x) * (1.0 - 2.0 * uq.x), 4.0 * uq.x * (1.0 - uq.x), uq.x * (2.0 * uq.x - 1.0));
+  let wy = vec3f((1.0 - uq.y) * (1.0 - 2.0 * uq.y), 4.0 * uq.y * (1.0 - uq.y), uq.y * (2.0 * uq.y - 1.0));
+  col += (sLat3[0].xyz * wx.x + sLat3[1].xyz * wx.y + sLat3[2].xyz * wx.z) * wy.x
+       + (sLat3[3].xyz * wx.x + sLat3[4].xyz * wx.y + sLat3[5].xyz * wx.z) * wy.y
+       + (sLat3[6].xyz * wx.x + sLat3[7].xyz * wx.y + sLat3[8].xyz * wx.z) * wy.z;
   let dc = p - 0.5 * (tileLo + tileHi);
   for (var c = 0u; c < 3u; c++) {
     let pl = vec3f(bitcast<f32>(atomicLoad(&sPlane[c * 3u])), bitcast<f32>(atomicLoad(&sPlane[c * 3u + 1u])), bitcast<f32>(atomicLoad(&sPlane[c * 3u + 2u])));
