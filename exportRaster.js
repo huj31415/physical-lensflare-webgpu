@@ -1,6 +1,6 @@
 // ===========================================================================
 // exportRaster.js — GLSL 4.30 compute port of the sparse-grid gather rasterizer (shaders.js:
-// gv, nodeBuild, primBuild, binCount, binScan, binFill, gather) for shader packs, plus the
+// gv, nodeBuild, primBuild, binScan, binFill, gather) for shader packs, plus the
 // pass stubs, a shaders.properties snippet and a store-only zip writer for the bundle.
 // The passes read the exported data texture (exportFit.js) instead of the lab's buffers.
 // ===========================================================================
@@ -47,13 +47,10 @@ function flareRasterConfig(M, s) {
     ['vertices', 'FLARE_PASS_GV', flareWg64(G * 3 * (N + 1) ** 2), 'grid vertices: polynomial fit, or traced with FLARE_TRACED'],
   ];
   if (sun) {
-    for (let l = 1; l <= flareNumLevels(N); l++) {
-      passes.push([`pyramid level ${l}`, `FLARE_PASS_NODES\n#define FLARE_LEVEL ${l}`, flareWg64(G * 3 * flareLevelSize(N, l) ** 2), 'sun-blur energy pyramid']);
-    }
+    passes.push(['pyramid', 'FLARE_PASS_PYRAMID', [G * 3, 1], 'sun-blur energy pyramid (one workgroup per grid), then which cells are drawn as triangles']);
   }
   passes.push(
-    ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records'],
-    ['bin count', 'FLARE_PASS_BINCOUNT', flareWg64(Math.min(numTris, primCap)), 'primitives per tile'],
+    ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records, primitives per tile'],
     ['bin scan', 'FLARE_PASS_BINSCAN', [1, 1], 'prefix sum of the tile counts'],
     ['bin fill', 'FLARE_PASS_BINFILL', flareWg64(Math.min(numTris, primCap)), 'tile lists'],
     ['gather', 'FLARE_PASS_GATHER', [Math.ceil(maxW / GATHER_TILE), Math.ceil(maxH / GATHER_TILE)], 'one workgroup per 16 x 16 tile writes the flare image'],
@@ -70,8 +67,8 @@ function flareRasterGlsl(M, cfg) {
 // flare_data.glsl and its data texture.
 //
 // Every frame, in order (a memory barrier between passes):
-//   cull -> vertices -> [pyramid levels 1..L, sun blur only] -> primitives -> bin count
-//   -> bin scan -> bin fill -> gather
+//   cull -> vertices -> [pyramid: sun blur only] -> primitives (with tile
+//   counts) -> bin scan -> bin fill -> gather
 // gather writes every pixel of FLARE_IMAGE (rgba16f, screen size): the flare in linear
 // units, already multiplied by FLARE_INTENSITY and the horizon fade. The lab displays
 // 1 - exp(-(scene + flare)); add it to your HDR colour before tonemapping.
@@ -116,7 +113,12 @@ ${bufDefs}
 
 layout(std430, binding = FLARE_SSBO_CTL) buffer FlareCtlBuffer { uint ctl[]; };
 layout(std430, binding = FLARE_SSBO_VERTS) buffer FlareVertBuffer { vec4 verts[]; };
-layout(std430, binding = FLARE_SSBO_NODES) buffer FlareNodeBuffer { vec4 nodes[]; };
+#ifdef FLARE_PASS_PYRAMID
+#define FLARE_COHERENT coherent   // the pyramid pass reads nodes written by other threads of its workgroup
+#else
+#define FLARE_COHERENT
+#endif
+layout(std430, binding = FLARE_SSBO_NODES) FLARE_COHERENT buffer FlareNodeBuffer { vec4 nodes[]; };
 layout(std430, binding = FLARE_SSBO_PRIMS) buffer FlarePrimBuffer { vec4 prims[]; };
 layout(std430, binding = FLARE_SSBO_TILES) buffer FlareTileBuffer { uint tileList[]; };
 
@@ -413,6 +415,12 @@ float wedgeGain(float G) {
 }
 
 // Is the cell drawn as triangles (not as a pyramid splat, and not empty)? Mirrors buildTri.
+// The cell flags, computed once per cell by the pyramid pass and kept in the spare w of the
+// first vertex's fourth record (the neighbour lookups of triInfo would otherwise walk the pyramid again)
+bool cellFlag(uint base, uint vps, uint ci, uint cj) {
+  return verts[(base + cj * vps + ci) * VERT_VEC4 + 4u].w > 0.5;
+}
+
 bool cellIsTriangles(uint gs, uint base, uint vps, uint N, uint ci, uint cj) {
   uint npg = nodesPerGrid(N);
   for (uint l = numLevels(N); l >= 1u; l--) {
@@ -493,7 +501,7 @@ uint triInfo(uint gs, uint base, uint vps, uint N, uint ci, uint cj, uint tri) {
       inner = sOwn * sNb < 0.0;
     }
     if (inner && (nc.x != i || nc.y != j)) {
-      inner = cellIsTriangles(gs, base, vps, N, uint(nc.x), uint(nc.y));
+      inner = cellFlag(base, vps, uint(nc.x), uint(nc.y));
     }
     if (!inner) {
       info |= (1u << k) | 8u;
@@ -758,28 +766,60 @@ ivec4 primTileRange(uint p) {
   return ivec4(lo, hi);
 }
 
-// Conservative triangle / tile overlap: every edge, pushed out by the sun reach, must reach the tile
-bool tileOverlaps(uint p, int tx, int ty) {
+// Conservative triangle / tile overlap: every edge, pushed out by the sun reach, must reach the
+// tile. The edge planes are read once per primitive (overlapSetup), not once per tile.
+struct OverlapTest {
+  bool point;
+  bool ellipse;   // a splat with a blur ellipse: its support is the ellipse, not its box
+  vec2 c;
+  vec4 Ji;
+  float rimOut;
+  vec3 e0;
+  vec3 e1;
+  vec3 e2;
+  vec3 ms;
+};
+
+OverlapTest overlapSetup(uint p) {
   uint o = p * TRI_VEC4;
   vec4 r1 = prims[o + 1u];
   vec4 r2 = prims[o + 2u];
-  if (r2.w > 0.5) {
-    return true;
+  OverlapTest t;
+  t.point = r2.w > 0.5;   // point-like: the bounding box test is enough
+  t.ellipse = t.point && r1.w > 0.0;
+  t.c = r1.xy;
+  t.Ji = vec4(0.0);
+  t.rimOut = 0.0;
+  if (t.ellipse) {
+    t.Ji = prims[o + 4u];                    // maps pixels to the unit sun disk
+    t.rimOut = 1.0 + 0.5 * prims[o + 3u].w;   // the soft rim reaches this far in |u|
   }
+  t.e0 = r1.xyz;
+  t.e1 = vec3(r1.w, r2.xy);
+  t.e2 = vec3(-t.e0.x - t.e1.x, -t.e0.y - t.e1.y, 1.0 - t.e0.z - t.e1.z);
+  t.ms = vec3(0.0);   // 0 without sun blur
+  if (!t.point && SUN) {
+    t.ms = vec3(prims[o + 9u].zw, prims[o + 11u].z);
+  }
+  return t;
+}
+
+bool tileOverlaps(OverlapTest t, int tx, int ty) {
   float half_ = float(TILE) * 0.5;
   vec2 centre = vec2(float(tx), float(ty)) * float(TILE) + vec2(half_);
-  vec3 e0 = r1.xyz;
-  vec3 e1 = vec3(r1.w, r2.xy);
-  vec3 e2 = vec3(-e0.x - e1.x, -e0.y - e1.y, 1.0 - e0.z - e1.z);
-  vec3 es[3] = vec3[3](e0, e1, e2);
-  vec3 ms = vec3(prims[o + 9u].zw, prims[o + 11u].z);
-  for (uint i = 0u; i < 3u; i++) {
-    vec3 e = es[i];
-    if (dot(e.xy, centre) + e.z + (abs(e.x) + abs(e.y)) * half_ + ms[i] < 0.0) {
-      return false;
+  if (t.point) {
+    if (!t.ellipse) {
+      return true;
     }
+    // the tile (a square of half-width half_) against the ellipse, in the unit-disk frame
+    vec2 d = centre - t.c;
+    vec2 u0 = vec2(dot(t.Ji.xy, d), dot(t.Ji.zw, d));
+    float reach = length(vec2(abs(t.Ji.x) + abs(t.Ji.y), abs(t.Ji.z) + abs(t.Ji.w))) * half_;
+    return length(u0) - reach <= t.rimOut;
   }
-  return true;
+  return dot(t.e0.xy, centre) + t.e0.z + (abs(t.e0.x) + abs(t.e0.y)) * half_ + t.ms.x >= 0.0
+      && dot(t.e1.xy, centre) + t.e1.z + (abs(t.e1.x) + abs(t.e1.y)) * half_ + t.ms.y >= 0.0
+      && dot(t.e2.xy, centre) + t.e2.z + (abs(t.e2.x) + abs(t.e2.y)) * half_ + t.ms.z >= 0.0;
 }
 
 uint numTris() {
@@ -1062,25 +1102,15 @@ void main() {
 }
 #endif
 
-#ifdef FLARE_PASS_NODES
-// Pyramid level FLARE_LEVEL from level FLARE_LEVEL - 1 (level 0 = cells, computed on the fly)
-layout(local_size_x = 64) in;
-void main() {
-  flareSetup();
-  if (!screenOK()) {
-    return;
-  }
+#ifdef FLARE_PASS_PYRAMID
+// One workgroup per grid: every level of its sun-blur pyramid (a barrier between levels), then the
+// flags of its cells (the cells drawn as triangles, read by the neighbours). One dispatch for all.
+layout(local_size_x = 256) in;
+
+// Node (ni, nj) of level l >= 1 of grid gs, from level l - 1 (level 0 = cells, computed on the fly)
+void buildNodeAt(uint gs, uint l, uint ni, uint nj) {
   uint N = FLARE_GRID;
-  uint l = uint(FLARE_LEVEL);
   uint n = levelSize(N, l);
-  uint idx = flatIndex();
-  if (idx >= n * n * ctl[0] * 3u) {
-    return;
-  }
-  uint gs = idx / (n * n);
-  uint rem = idx % (n * n);
-  uint ni = rem % n;
-  uint nj = rem / n;
   uint npg = nodesPerGrid(N);
   uint vps = N + 1u;
   uint base = gs * vps * vps;
@@ -1124,10 +1154,38 @@ void main() {
   nodes[k * 2u] = vec4(nd.c, nd.e, nd.r);
   nodes[k * 2u + 1u] = nd.J;
 }
+
+void main() {
+  flareSetup();
+  if (!screenOK()) {
+    return;
+  }
+  uint N = FLARE_GRID;
+  uint gs = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if (gs >= ctl[0] * 3u) {
+    return;
+  }
+  uint li = gl_LocalInvocationIndex;
+  for (uint l = 1u; l <= numLevels(N); l++) {
+    uint n = levelSize(N, l);
+    for (uint i = li; i < n * n; i += 256u) {
+      buildNodeAt(gs, l, i % n, i / n);
+    }
+    memoryBarrierBuffer();
+    barrier();
+  }
+  uint vps = N + 1u;
+  uint base = gs * vps * vps;
+  for (uint cell = li; cell < N * N; cell += 256u) {
+    uint ci = cell % N;
+    uint cj = cell / N;
+    verts[(base + cj * vps + ci) * VERT_VEC4 + 4u].w = cellIsTriangles(gs, base, vps, N, ci, cj) ? 1.0 : 0.0;
+  }
+}
 #endif
 
 #ifdef FLARE_PASS_PRIMS
-// Build each primitive record once and append it to the compact list
+// Build each primitive record once, append it to the compact list and count its tiles
 layout(local_size_x = 64) in;
 void main() {
   flareSetup();
@@ -1150,26 +1208,13 @@ void main() {
   for (uint k = 0u; k < TRI_VEC4; k++) {
     prims[p * TRI_VEC4 + k] = t.r[k];
   }
-}
-#endif
-
-#ifdef FLARE_PASS_BINCOUNT
-// Primitives per tile
-layout(local_size_x = 64) in;
-void main() {
-  flareSetup();
-  if (!screenOK()) {
-    return;
-  }
-  uint idx = flatIndex();
-  if (idx >= primCount()) {
-    return;
-  }
-  ivec4 tr = primTileRange(idx);
-  int ntx = int(numTiles().x);
+  // count the primitive in every tile it reaches (the fill pass lists it there after the prefix sum)
+  ivec4 tr = primTileRange(p);
+  int ntx = int(nt.x);
+  OverlapTest ov = overlapSetup(p);
   for (int ty = tr.y; ty <= tr.w; ty++) {
     for (int tx = tr.x; tx <= tr.z; tx++) {
-      if (tileOverlaps(idx, tx, ty)) {
+      if (tileOverlaps(ov, tx, ty)) {
         atomicAdd(ctl[FLARE_CTL_TC + uint(ty * ntx + tx)], 1u);
       }
     }
@@ -1233,9 +1278,10 @@ void main() {
   ivec4 tr = primTileRange(idx);
   uvec2 nt = numTiles();
   uint T = nt.x * nt.y;
+  OverlapTest ov = overlapSetup(idx);
   for (int ty = tr.y; ty <= tr.w; ty++) {
     for (int tx = tr.x; tx <= tr.z; tx++) {
-      if (!tileOverlaps(idx, tx, ty)) {
+      if (!tileOverlaps(ov, tx, ty)) {
         continue;
       }
       uint tile = uint(ty) * nt.x + uint(tx);
@@ -1321,21 +1367,38 @@ float diskEdgeArea(vec2 a, vec2 b) {
   float t2 = clamp((-B + sq) / A, 0.0, 1.0);
   vec2 p1 = a + d * t1;
   vec2 p2 = a + d * t2;
-  return diskSector(a, p1) + 0.5 * (p1.x * p2.y - p1.y * p2.x) + diskSector(p2, b);
+  // the arcs (atan) only where an end lies outside the disk
+  float area = 0.5 * (p1.x * p2.y - p1.y * p2.x);
+  if (t1 > 0.0) {
+    area += diskSector(a, p1);
+  }
+  if (t2 < 1.0) {
+    area += diskSector(p2, b);
+  }
+  return area;
 }
 
 // Fraction of the sun disk for which the pixel is covered and passes the clipping
+// The clipping half-planes {cK . u <= dK}, at most 5, are kept as a queue in scalars (dynamic indexing
+// of a local array, or of a struct, goes through memory): PUSH_PLANE appends at position na,
+// POP_PLANE drops the first
+#define PUSH_PLANE(NN, DD) if (na == 0u) { c0 = NN; d0 = DD; } else if (na == 1u) { c1 = NN; d1 = DD; } else if (na == 2u) { c2 = NN; d2 = DD; } else if (na == 3u) { c3 = NN; d3 = DD; } else { c4 = NN; d4 = DD; } na++;
+#define POP_PLANE c0 = c1; c1 = c2; c2 = c3; c3 = c4; d0 = d1; d1 = d2; d2 = d3; d3 = d4;
+
 float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apUy, bool translated, bool clipFree) {
-  vec2 cn[5];
-  float cd[5];
+  vec2 c0 = vec2(0.0), c1 = vec2(0.0), c2 = vec2(0.0), c3 = vec2(0.0), c4 = vec2(0.0);
+  float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0;
   uint na = 0u;
   vec2 Ws[3] = vec2[3](r7.xy, r7.zw, -r7.xy - r7.zw);
-  for (uint i = 0u; i < 3u; i++) {
-    if (w[i] < m[i]) {
-      cn[na] = Ws[i];
-      cd[na] = w[i];
-      na++;
-    }
+  // m > 0 where a plane is needed: shared edges were rejected by w >= 0 already
+  if (w.x < m.x) {
+    PUSH_PLANE(Ws[0], w.x)
+  }
+  if (w.y < m.y) {
+    PUSH_PLANE(Ws[1], w.y)
+  }
+  if (w.z < m.z) {
+    PUSH_PLANE(Ws[2], w.z)
   }
   uint ne = na;
   if (!clipFree) {
@@ -1344,9 +1407,7 @@ float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apU
       return 0.0;
     }
     if (1.0 - rho < rl) {
-      cn[na] = r8.xy;
-      cd[na] = 1.0 - rho;
-      na++;
+      PUSH_PLANE(r8.xy, 1.0 - rho)
     }
     vec3 g = irisSdf(ap);
     vec2 irisN = -(g.y * r8.zw + g.z * apUy);
@@ -1355,16 +1416,14 @@ float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apU
       return 0.0;
     }
     if (g.x < il) {
-      cn[na] = irisN;
-      cd[na] = g.x;
-      na++;
+      PUSH_PLANE(irisN, g.x)
     }
   }
   if (na == 0u) {
     return 1.0;
   }
   if (na == 1u) {
-    return diskFraction(cd[0], cn[0]);
+    return diskFraction(d0, c0);
   }
   vec2 poly[24];   // two halves: the clipper reads one and writes the other
   uint n = 4u;
@@ -1390,10 +1449,14 @@ float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apU
     poly[2] = vec2(1.0, 1.0);
     poly[3] = vec2(-1.0, 1.0);
   }
+  for (uint s = 0u; s < k0; s++) {   // the triangle already satisfies its own planes
+    POP_PLANE
+  }
   for (uint k = k0; k < na; k++) {
-    // keep the part with cn . u <= cd (Sutherland-Hodgman)
-    vec2 nrm = cn[k];
-    float d = cd[k];
+    // keep the part with c0 . u <= d0 (Sutherland-Hodgman), then drop that plane
+    vec2 nrm = c0;
+    float d = d0;
+    POP_PLANE
     if (n == 0u || dot(nrm, nrm) < 1.0e-12) {
       if (d < 0.0) {
         n = 0u;
@@ -1402,11 +1465,14 @@ float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apU
     }
     uint dst = 12u - src;
     uint m = 0u;
+    vec2 a = poly[src];
+    float da = dot(nrm, a) - d;
+    vec2 a0 = a;
+    float da0 = da;
     for (uint i = 0u; i < n; i++) {
-      vec2 a = poly[src + i];
-      vec2 b = poly[src + (i + 1u) % n];
-      float da = dot(nrm, a) - d;
-      float db = dot(nrm, b) - d;
+      bool last = i + 1u >= n;   // the last edge closes on the first vertex (no modulo)
+      vec2 b = last ? a0 : poly[src + i + 1u];
+      float db = last ? da0 : dot(nrm, b) - d;
       if (da <= 0.0) {
         poly[dst + m] = a;
         m++;
@@ -1415,13 +1481,15 @@ float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apU
         poly[dst + m] = a + (b - a) * (da / (da - db));
         m++;
       }
+      a = b;
+      da = db;
     }
     src = dst;
     n = m;
   }
   float area = 0.0;
   for (uint i = 0u; i < n; i++) {
-    area += diskEdgeArea(poly[src + i], poly[src + (i + 1u) % n]);
+    area += diskEdgeArea(poly[src + i], i + 1u < n ? poly[src + i + 1u] : poly[src]);
   }
   return clamp(abs(area) * 0.318309886, 0.0, 1.0);
 }
@@ -1449,6 +1517,9 @@ float shadeTri(uint k, vec2 p) {
     float rim = rimProfile(length(u), r3.w);
     if (rim <= 0.0) {
       return 0.0;
+    }
+    if (r3.x < -1.0e8) {
+      return r1.z / r1.w * rim;   // clipping is already in the energy (pyramid nodes, clear triangles)
     }
     vec4 r8 = sTri[o + 8u];
     vec4 r9 = sTri[o + 9u];
@@ -1515,6 +1586,11 @@ vec4 tilePlane(uint o, vec2 lo, vec2 hi) {
   if (r2.z < 0.0) {
     return none;
   }
+  // a primitive whose box is smaller than the tile cannot cover it
+  vec4 box = sTri[o];
+  if (box.z - box.x < hi.x - lo.x || box.w - box.y < hi.y - lo.y) {
+    return none;
+  }
   vec2 corners[4] = vec2[4](lo, vec2(hi.x, lo.y), hi, vec2(lo.x, hi.y));
   vec2 centre = 0.5 * (lo + hi);
 
@@ -1579,6 +1655,25 @@ vec4 tilePlane(uint o, vec2 lo, vec2 hi) {
   return vec4(r2.z, c, r4.x * r3.w, r4.y * r3.w);
 }
 
+// Element t of this thread's share of the batch starting at list position b (zero past the end)
+vec4 fetchRec(uint b, uint end, uint recLen, uint li, uint t) {
+  uint n = min(GATHER_BATCH, end - min(b, end));
+  uint e = li + t * TILE * TILE;
+  if (e >= n * recLen) {
+    return vec4(0.0);
+  }
+  uint k = e / recLen;
+  return prims[tileList[b + k] * TRI_VEC4 + (e - k * recLen)];
+}
+
+void storeRec(vec4 v, uint n, uint recLen, uint li, uint t) {
+  uint e = li + t * TILE * TILE;
+  if (e < n * recLen) {
+    uint k = e / recLen;
+    sTri[k * TRI_VEC4 + (e - k * recLen)] = v;
+  }
+}
+
 void main() {
   flareSetup();
   uvec2 nt = numTiles();
@@ -1612,6 +1707,11 @@ void main() {
   uint band = li / BAND_THREADS;
   uint lane = li % BAND_THREADS;
   uint recLen = SUN ? TRI_VEC4 : 7u;   // without sun blur only the first 7 vec4 are used
+  // The batch's records are fetched one batch ahead into registers (3 vec4 per thread cover
+  // GATHER_BATCH * TRI_VEC4 records), so their latency hides behind the previous batch's shading.
+  vec4 pre0 = fetchRec(range.x, range.y, recLen, li, 0u);
+  vec4 pre1 = fetchRec(range.x, range.y, recLen, li, 1u);
+  vec4 pre2 = fetchRec(range.x, range.y, recLen, li, 2u);
   for (uint b = range.x; b < range.y; b += GATHER_BATCH) {
     uint n = min(GATHER_BATCH, range.y - b);
     if (li < NUM_BANDS) {
@@ -1620,12 +1720,10 @@ void main() {
     if (li == 0u) {
       sCoarseN = 0u;
     }
-    // the whole workgroup copies the batch (coalesced)
-    for (uint e = li; e < n * recLen; e += TILE * TILE) {
-      uint k = e / recLen;
-      uint c = e - k * recLen;
-      sTri[k * TRI_VEC4 + c] = prims[tileList[b + k] * TRI_VEC4 + c];
-    }
+    // the whole workgroup stores the batch (coalesced)
+    storeRec(pre0, n, recLen, li, 0u);
+    storeRec(pre1, n, recLen, li, 1u);
+    storeRec(pre2, n, recLen, li, 2u);
     WG_BARRIER
     if (li < n) {
       vec4 r2 = sTri[li * TRI_VEC4 + 2u];
@@ -1657,7 +1755,24 @@ void main() {
         float y1 = min(floor(bb.w - tileLo.y - 0.5), float(TILE - 1u));
         if (x0 <= x1 && y0 <= y1) {
           uint rowsPerBand = BAND_THREADS / TILE;
+          // triangles: edge planes, pushed out by the sun reach; a band is listed only if its
+          // rectangle of pixels can touch the triangle
+          bool tri = r2.w < 0.5;
+          vec4 q1 = sTri[li * TRI_VEC4 + 1u];
+          vec3 ea = q1.xyz;
+          vec3 eb = vec3(q1.w, r2.xy);
+          vec3 ec = vec3(-q1.x - q1.w, -q1.y - r2.x, 1.0 - q1.z - r2.y);
+          vec3 ms = SUN ? vec3(sTri[li * TRI_VEC4 + 9u].zw, sTri[li * TRI_VEC4 + 11u].z) : vec3(0.0);
+          vec2 halfBand = vec2(0.5 * float(TILE), 0.5 * float(rowsPerBand));
           for (uint bd = uint(y0) / rowsPerBand; bd <= uint(y1) / rowsPerBand; bd++) {
+            if (tri) {
+              vec2 c = tileLo + vec2(halfBand.x, (float(bd) + 0.5) * float(rowsPerBand));
+              if (dot(ea.xy, c) + ea.z + dot(abs(ea.xy), halfBand) + ms.x < 0.0
+                  || dot(eb.xy, c) + eb.z + dot(abs(eb.xy), halfBand) + ms.y < 0.0
+                  || dot(ec.xy, c) + ec.z + dot(abs(ec.xy), halfBand) + ms.z < 0.0) {
+                continue;
+              }
+            }
             uint slot = atomicAdd(sBandN[bd], 1u);
             sBand[bd * GATHER_BATCH + slot] = li;
           }
@@ -1665,30 +1780,41 @@ void main() {
       }
     }
     WG_BARRIER
-    // smooth primitives on a 5 x 5 lattice: each warp takes every NUM_BANDS-th, 25 lanes each
-    if (lane < 25u && SUN) {
-      vec2 lp = tileLo + vec2(float(lane % 5u), float(lane / 5u)) * (float(TILE) * 0.25);
-      uint cnt = sCoarseN;
-      for (uint i = band; i < cnt; i += NUM_BANDS) {
-        uint k = sCoarseIdx[i];
-        vec4 bb = sTri[k * TRI_VEC4];
-        if (lp.x < bb.x || lp.y < bb.y || lp.x > bb.z || lp.y > bb.w) {
-          continue;
-        }
-        uint ch = uint(sTri[k * TRI_VEC4 + 2u].z);
-        lat[ch] += shadeTri(k, lp);
+    // start fetching the next batch (consumed at the top of the next iteration)
+    pre0 = fetchRec(b + GATHER_BATCH, range.y, recLen, li, 0u);
+    pre1 = fetchRec(b + GATHER_BATCH, range.y, recLen, li, 1u);
+    pre2 = fetchRec(b + GATHER_BATCH, range.y, recLen, li, 2u);
+    // One loop, so shadeTri is inlined once (two call sites double the register pressure and
+    // the code of the kernel, which costs far more than the loop's few extra selects): first this
+    // warp's share of the smooth primitives (every NUM_BANDS-th; their first 25 lanes evaluate the
+    // 5 x 5 lattice), then the primitives listed for its band of rows (every lane its own pixel).
+    {
+      uint nL = 0u;
+      if (SUN) {
+        uint cntC = sCoarseN;
+        nL = cntC > band ? (cntC - band + NUM_BANDS - 1u) / NUM_BANDS : 0u;
       }
-    }
-    if (inside) {
-      uint cnt = sBandN[band];
-      for (uint i = 0u; i < cnt; i++) {
-        uint k = sBand[band * GATHER_BATCH + i];
-        vec4 bb = sTri[k * TRI_VEC4];
-        if (p.x < bb.x || p.y < bb.y || p.x > bb.z || p.y > bb.w) {
+      uint nP = sBandN[band];
+      vec2 lp = tileLo + vec2(float(lane % 5u), float(lane / 5u)) * (float(TILE) * 0.25);
+      for (uint i = 0u; i < nL + nP; i++) {
+        bool isLat = i < nL;
+        if (isLat ? lane >= 25u : !inside) {
           continue;
         }
-        uint ch = uint(sTri[k * TRI_VEC4 + 2u].z);
-        col[ch] += shadeTri(k, p);
+        uint k = isLat ? sCoarseIdx[band + i * NUM_BANDS] : sBand[band * GATHER_BATCH + (i - nL)];
+        vec2 q = isLat ? lp : p;
+        vec4 bb = sTri[k * TRI_VEC4];
+        if (q.x < bb.x || q.y < bb.y || q.x > bb.z || q.y > bb.w) {
+          continue;
+        }
+        // channel as a mask (a dynamic index into a vec3 goes through memory)
+        float ch = sTri[k * TRI_VEC4 + 2u].z;
+        vec3 v = shadeTri(k, q) * vec3(ch < 0.5, ch > 0.5 && ch < 1.5, ch > 1.5);
+        if (isLat) {
+          lat += v;
+        } else {
+          col += v;
+        }
       }
     }
     WG_BARRIER

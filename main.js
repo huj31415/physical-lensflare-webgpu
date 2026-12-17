@@ -112,7 +112,7 @@ function updateCamera() {
 let device, ctx, canvasFormat;
 let computeBGL, hwBGL, binBGL;
 let csPipeline, gvPipeline, resolvePipeline, hwPipeline, renderPipeline;
-let binCountPipeline, binScanPipeline, binFillPipeline, gatherPipeline, nodeBuildPipeline, primBuildPipeline;
+let binScanPipeline, binFillPipeline, gatherPipeline, pyramidPipeline, primBuildPipeline;
 let primBuffer;
 let nodeBuffer, levelUniform;
 let paramBuffers = [], renderUniform;
@@ -173,6 +173,12 @@ function rebuildBindGroups() {
 // Half diagonal of the displayed image on the sensor (mm)
 const sensorRadiusMm = () => Math.hypot(width, height) / (2 * pixelScale);
 
+// The exported fit is made for a 16:10 image (width:height), whatever the window shape, so the fit region
+// covers at least that half diagonal. Wider images are covered too; taller ones need a refit.
+const EXPORT_ASPECT = 16 / 10;
+const EXPORT_RADIUS_MM = Math.hypot(1, 1 / EXPORT_ASPECT) * SENSOR_WIDTH / 2;
+const fitRadiusMm = () => Math.max(sensorRadiusMm(), EXPORT_RADIUS_MM);
+
 function resize() {
   const dpr = Math.min(devicePixelRatio || 1, 2);
   width = Math.min(Math.round(innerWidth * dpr), 1280);
@@ -182,7 +188,7 @@ function resize() {
   pixelScale = width / SENSOR_WIDTH;
 
   [...accBuffers, ...histBuffers].forEach(b => b.destroy());
-  accBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }));
+  accBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC }));
   histBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 16, usage: GPUBufferUsage.STORAGE }));
 
   if (dummyTarget) dummyTarget.destroy();
@@ -201,7 +207,7 @@ function resize() {
 }
 
 // The polynomial fit only covers a region of interest on the sensor (see optics.js)
-const needsRefit = () => !isBusy && fullModel && fullModel.roi < sensorRadiusMm() * ROI_PER_IMAGE_RADIUS - 0.5;
+const needsRefit = () => !isBusy && fullModel && fullModel.roi < fitRadiusMm() * ROI_PER_IMAGE_RADIUS - 0.5;
 
 // ---------------------------------------------------------------------------
 // Lens loading: parse -> fit (CPU) -> upload
@@ -292,7 +298,7 @@ async function loadLens(index) {
     model.coatMode = $('coat').checked ? 1 : 0;
     await fitGhostPolynomials(model, (g, n) => {
       $('info').textContent = `Fitting ${lensLabel(pbrtDatStrings[index], index)}\nghost ${g}/${n}`;
-    }, { roi: sensorRadiusMm() });
+    }, { roi: fitRadiusMm() });
     fullModel = model;
     lensIndex = index;
     select.value = index;
@@ -342,6 +348,43 @@ function packParams(method, jitterIdx, passes, frame, sunMode) {
   ]);
 }
 
+// ---- Per-pass GPU timing (only where the device offers timestamp queries) ----------------------
+let profile = null;
+const passName = pipeline => pipeline.label || '?';
+
+// Mean GPU time of every compute pass of a frame, summed per pass name: [[name, ms], ...]
+async function profilePasses(method, sunMode, n = 30) {
+  if (!device.features.has('timestamp-query')) return null;
+  const frame = prepareFrame();
+  const max = 64;
+  const set = device.createQuerySet({ type: 'timestamp', count: max * 2 });
+  const resolveBuf = device.createBuffer({ size: max * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+  const readBuf = device.createBuffer({ size: max * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const sums = new Map();
+  let total = 0;
+  for (let it = 0; it < n + 3; it++) {
+    profile = { set, n: 0, max, labels: [] };
+    const enc = device.createCommandEncoder();
+    encodeScatter(enc, 0, method, false, frame, sunMode);
+    const used = profile.n, labels = profile.labels;
+    profile = null;
+    enc.resolveQuerySet(set, 0, used * 2, resolveBuf, 0);
+    enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, used * 16);
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const t = new BigUint64Array(readBuf.getMappedRange().slice(0));
+    readBuf.unmap();
+    if (it < 3) continue;
+    for (let i = 0; i < used; i++) {
+      const ms = Number(t[2 * i + 1] - t[2 * i]) / 1e6;
+      sums.set(labels[i], (sums.get(labels[i]) ?? 0) + ms / n);
+      total += ms / n;
+    }
+  }
+  set.destroy(); resolveBuf.destroy(); readBuf.destroy();
+  return [...sums.entries(), ['total', total]];
+}
+
 // Sparse ray grid methods: 2 = traced vertices (Hullin 2011), 3 = polynomial vertices
 const isGrid = method => method === 2 || method === 3;
 
@@ -362,7 +405,13 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
   }
 
   const dispatchGroups = (pipeline, gx, gy, slot, groups = computeBindGroups, level = 0) => {
-    const pass = encoder.beginComputePass();
+    const desc = {};
+    if (profile && profile.n < profile.max) {   // GPU timestamps around this pass (see profilePasses)
+      const i = profile.n++;
+      profile.labels.push(passName(pipeline));
+      desc.timestampWrites = { querySet: profile.set, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 };
+    }
+    const pass = encoder.beginComputePass(desc);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, groups[bufIdx], groups === binBindGroups ? [slot * PARAM_STRIDE, level * 256] : [slot * PARAM_STRIDE]);
     pass.dispatchWorkgroups(gx, gy);
@@ -392,12 +441,11 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
         } else {
           // Single-pass sun blur: energy pyramid for the level-of-detail splats
           if (singlePass) {
-            for (let l = 1; l <= numLevels(grid); l++) dispatch(nodeBuildPipeline, n * 3 * levelSize(grid, l) ** 2, k, binBindGroups, l);
+            dispatchGroups(pyramidPipeline, n * 3, 1, k, binBindGroups);   // one workgroup per grid: all levels, then the cell flags
           }
-          // Gather: build records -> count per tile -> prefix sum -> fill -> one workgroup per tile
+          // Gather: build records and count per tile -> prefix sum -> fill -> one workgroup per tile
           encoder.clearBuffer(tileCountBuffer);
           dispatch(primBuildPipeline, numTris, k, binBindGroups);
-          dispatch(binCountPipeline, numTris, k, binBindGroups);
           dispatchGroups(binScanPipeline, 1, 1, k, binBindGroups);
           dispatch(binFillPipeline, numTris, k, binBindGroups);
           dispatchGroups(gatherPipeline, Math.ceil(width / GATHER_TILE), Math.ceil(height / GATHER_TILE), k, binBindGroups);
@@ -507,6 +555,8 @@ $('bench').onclick = async () => {
     }
     lines.push(`${label} ${((performance.now() - t0) / 20).toFixed(2)} ms`);
   }
+  const prof = await profilePasses(3, 2);
+  if (prof) lines.push(`GPU time per pass, poly grid + fitted blur: ` + prof.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(', ') + ' ms');
   $('info').dataset.b = `\nBenchmark (scatter + resolve, ${frame.count} ghosts, incl. submit latency):\n` + lines.join('\n');
   isBusy = false;
 };
@@ -563,6 +613,7 @@ $('exportFit').onclick = () => {
   try {
     const adapter = await navigator.gpu.requestAdapter();
     device = await adapter.requestDevice({
+      requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [],
       requiredLimits: {
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
         maxBufferSize: adapter.limits.maxBufferSize,
@@ -601,7 +652,7 @@ $('exportFit').onclick = () => {
     });
     const computeLayout = device.createPipelineLayout({ bindGroupLayouts: [computeBGL] });
     [csPipeline, gvPipeline, resolvePipeline] = ['cs', 'gv', 'resolve'].map(entryPoint =>
-      device.createComputePipeline({ layout: computeLayout, compute: { module: computeModule, entryPoint } }));
+      device.createComputePipeline({ label: entryPoint, layout: computeLayout, compute: { module: computeModule, entryPoint } }));
 
     // Gather rasterizer (own layout: it needs the tile buffers but not the lens tables)
     binBGL = device.createBindGroupLayout({
@@ -618,8 +669,8 @@ $('exportFit').onclick = () => {
       ],
     });
     const binLayout = device.createPipelineLayout({ bindGroupLayouts: [binBGL] });
-    [binCountPipeline, binScanPipeline, binFillPipeline, gatherPipeline, nodeBuildPipeline, primBuildPipeline] = ['binCount', 'binScan', 'binFill', 'gather', 'nodeBuild', 'primBuild'].map(entryPoint =>
-      device.createComputePipeline({ layout: binLayout, compute: { module: computeModule, entryPoint } }));
+    [binScanPipeline, binFillPipeline, gatherPipeline, pyramidPipeline, primBuildPipeline] = ['binScan', 'binFill', 'gather', 'pyramid', 'primBuild'].map(entryPoint =>
+      device.createComputePipeline({ label: entryPoint, layout: binLayout, compute: { module: computeModule, entryPoint } }));
     tileListBuffer = device.createBuffer({ size: TILE_LIST_CAP * 4, usage: GPUBufferUsage.STORAGE });
     primBuffer = device.createBuffer({ size: PRIM_CAP * PRIM_BYTES, usage: GPUBufferUsage.STORAGE });
     levelUniform = device.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });

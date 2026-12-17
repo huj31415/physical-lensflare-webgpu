@@ -113,9 +113,41 @@ fn splat(i: u32, v: u32) {
 
 // ---------------------------------------------------------------------------
 // Compute module: exact trace / polynomial scatter (cs), sparse grid vertices (gv),
-// the tile-binned gather rasterizer (binCount, binScan, binFill, gather) and the
+// the tile-binned gather rasterizer (primBuild, binScan, binFill, gather) and the
 // history resolve pass.
 // ---------------------------------------------------------------------------
+// evalZone as fully unrolled code: the Chebyshev values and the 21 terms are scalars with static
+// indices (dynamic indexing of local arrays goes through memory), a term group is skipped by a
+// uniform check of the degree. Same sums in the same order as the loops it replaces.
+// Outputs: [sensor x, sensor y, aperture x, aperture y, tau]  (tau is stored as log(tau))
+function evalZoneWgsl() {
+  const L = [];
+  L.push('fn evalZone(zoneIdx: u32, channel: u32, q: vec2f, deg: u32) -> array<f32, 5> {');
+  L.push('  let x = clamp(q.x, -1.0, 1.0);');
+  L.push('  let y = clamp(q.y, -1.0, 1.0);');
+  for (const [n, v] of [['u', 'x'], ['v', 'y']]) {
+    L.push(`  let ${n}0 = 1.0;`);
+    L.push(`  let ${n}1 = ${v};`);
+    for (let i = 2; i < 6; i++) L.push(`  let ${n}${i} = 2.0 * ${v} * ${n}${i - 1} - ${n}${i - 2};`);
+  }
+  L.push('  let dg = clamp(deg, 1u, 5u);');
+  L.push('  let base = ((zoneIdx * 3u + channel) * 5u + (dg - 1u)) * FIT_STRIDE;');
+  for (let o = 0; o < 5; o++) L.push(`  var o${o} = 0.0;`);
+  let n = 0;
+  for (let D = 0; D <= 5; D++) {
+    if (D > 0) L.push(`  if (dg >= ${D}u) {`);
+    for (let b = 0; b <= D; b++) {
+      L.push(`  let w${n} = u${D - b} * v${b};`);
+      for (let o = 0; o < 5; o++) L.push(`  o${o} += coefs[base + ${o * 21 + n}u] * w${n};`);
+      n++;
+    }
+    if (D > 0) L.push('  }');
+  }
+  L.push('  return array<f32, 5>(o0, o1, o2, o3, exp(min(o4, coefs[base + 105u])));');
+  L.push('}');
+  return L.join('\n');
+}
+
 const CS_SOURCE = `
 ${WGSL_COMMON}
 
@@ -353,37 +385,7 @@ fn lookupZones(ghostIdx: u32, L: vec3f) -> ZoneInfo {
 // Polynomials and masks are parametrised by the normalised box coordinate q in [-1,1]^2 of
 // the zone they were fitted in. Between two zones the pupil box is interpolated and BOTH
 // zones are evaluated at the same q, so no polynomial is ever extrapolated.
-fn cheb(x: f32) -> array<f32, 6> {
-  var t: array<f32, 6>;
-  t[0] = 1.0;
-  t[1] = x;
-  for (var i = 2; i < 6; i++) {
-    t[i] = 2.0 * x * t[i - 1] - t[i - 2];
-  }
-  return t;
-}
-
-// Outputs: [sensor x, sensor y, aperture x, aperture y, tau]  (tau is stored as log(tau))
-fn evalZone(zoneIdx: u32, channel: u32, q: vec2f, deg: u32) -> array<f32, 5> {
-  let tu = cheb(clamp(q.x, -1.0, 1.0));
-  let tv = cheb(clamp(q.y, -1.0, 1.0));
-  let dg = clamp(deg, 1u, 5u);
-  let base = ((zoneIdx * 3u + channel) * 5u + (dg - 1u)) * FIT_STRIDE;
-
-  var out: array<f32, 5>;
-  var coefIdx = 0u;
-  for (var D = 0u; D <= dg; D++) {
-    for (var b = 0u; b <= D; b++) {
-      let basis = tu[D - b] * tv[b];
-      for (var o = 0u; o < 5u; o++) {
-        out[o] += coefs[base + o * 21u + coefIdx] * basis;
-      }
-      coefIdx++;
-    }
-  }
-  out[4] = exp(min(out[4], coefs[base + 105u]));
-  return out;
-}
+${evalZoneWgsl()}
 
 // Bilinear lookup of the baked outline grid: max(rho, |sensor| / ROI), <= 1 inside the ghost
 fn evalMask(zoneIdx: u32, q: vec2f) -> f32 {
@@ -536,7 +538,7 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
 
 // ---- Tile-binned gather rasterizer for the sparse grid --------------------------
 // Each surviving triangle (or sun-blur splat) is built once into a compact record list
-// (primBuild); records are binned into TILE x TILE pixel tiles (binCount -> binScan ->
+// (primBuild); records are binned into TILE x TILE pixel tiles (primBuild counts -> binScan ->
 // binFill, with a triangle/tile overlap test); then one workgroup per tile and one thread per pixel
 // gathers the triangles of its tile from workgroup memory and writes its own pixel once
 // (no per-fragment atomics, no per-triangle pixel loops).
@@ -662,11 +664,11 @@ fn setTiles(t: ptr<function, Tri>) {
 // ---- Sun-blur level of detail: per-grid energy pyramid ----------------------------------
 // Leaf = one grid cell: clipped energy (tau, rho <= 1, iris at its corners), the energy
 // centroid on the sensor (pixels), a bounding radius and the blur J (pixels per unit sun
-// offset). Level l > 0 nodes combine 2x2 children (nodeBuild, one dispatch per level).
+// offset). Level l > 0 nodes combine 2x2 children (pyramid: one workgroup per grid, a barrier per level).
 // The rasterizer uses the coarsest node whose radius is at most SUN_LOD_K x its smallest blur
 // semi-axis, as one soft-edged ellipse splat.
 @group(0) @binding(12) var<storage, read_write> nodes: array<vec4f>;   // 2 vec4f per node: (centroid, energy, radius), J
-@group(0) @binding(13) var<uniform> LV: vec4u;                         // x = level built by nodeBuild
+@group(0) @binding(13) var<uniform> LV: vec4u;                         // unused (was the level built by nodeBuild)
 
 struct Node {
   c: vec2f,
@@ -771,20 +773,10 @@ fn loadNode(k: u32) -> Node {
   return nd;
 }
 
-// ---- Entry: build pyramid level LV.x from level LV.x - 1 (level 0 = cells, computed on the fly)
-@compute @workgroup_size(64)
-fn nodeBuild(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
+// Build node (ni, nj) of pyramid level l >= 1 of grid gs from level l - 1 (level 0 = cells, computed on the fly)
+fn buildNodeAt(gs: u32, l: u32, ni: u32, nj: u32) {
   let N = u32(P.b.y);
-  let l = LV.x;
   let n = levelSize(N, l);
-  let idx = gid.y * nw.x * 64u + gid.x;
-  if (idx >= n * n * u32(P.d.z) * 3u) {
-    return;
-  }
-  let gs = idx / (n * n);
-  let rem = idx % (n * n);
-  let ni = rem % n;
-  let nj = rem / n;
   let npg = nodesPerGrid(N);
   let vps = N + 1u;
   let base = gs * vps * vps;
@@ -920,7 +912,7 @@ fn triInfo(gs: u32, base: u32, vps: u32, N: u32, ci: u32, cj: u32, tri: u32) -> 
       inner = sOwn * sNb < 0.0;
     }
     if (inner && any(nc != vec2i(i, j))) {
-      inner = cellIsTriangles(gs, base, vps, N, u32(nc.x), u32(nc.y));
+      inner = cellFlag(base, vps, u32(nc.x), u32(nc.y));
     }
     if (!inner) {
       info |= (1u << k) | 8u;
@@ -1191,6 +1183,34 @@ fn buildTri(triId: u32) -> Tri {
   return t;
 }
 
+// ---- Entry: flag every cell that is drawn as triangles (single-pass sun blur only) ------------
+// ---- Entry: one workgroup per grid builds its whole sun-blur pyramid (level by level, a barrier
+// between levels) and then the flags of its cells. One dispatch instead of one per level.
+@compute @workgroup_size(256)
+fn pyramid(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u,
+           @builtin(local_invocation_index) li: u32) {
+  let N = u32(P.b.y);
+  let gs = wid.y * nw.x + wid.x;
+  if (gs >= u32(P.d.z) * 3u) {
+    return;
+  }
+  for (var l = 1u; l <= numLevels(N); l++) {
+    let n = levelSize(N, l);
+    for (var i = li; i < n * n; i += 256u) {
+      buildNodeAt(gs, l, i % n, i / n);
+    }
+    storageBarrier();
+    workgroupBarrier();
+  }
+  let vps = N + 1u;
+  let base = gs * vps * vps;
+  for (var cell = li; cell < N * N; cell += 256u) {
+    let ci = cell % N;
+    let cj = cell / N;
+    verts[(base + cj * vps + ci) * VERT_VEC4 + 4u].w = select(0.0, 1.0, cellIsTriangles(gs, base, vps, N, ci, cj));
+  }
+}
+
 // Primitive count (appended by primBuild; the counter sits after the tile counts and cursors)
 fn primCount() -> u32 {
   let nt = numTiles();
@@ -1205,29 +1225,60 @@ fn primTileRange(p: u32) -> vec4i {
   return vec4i(lo, hi);
 }
 
-// Conservative triangle / tile overlap: every edge, pushed out by the sun reach, must reach the tile
-fn tileOverlaps(p: u32, tx: i32, ty: i32) -> bool {
+// Conservative triangle / tile overlap: every edge, pushed out by the sun reach, must reach the
+// tile. The edge planes are read once per primitive (overlapSetup), not once per tile.
+struct OverlapTest {
+  point: bool,
+  ellipse: bool,   // a splat with a blur ellipse: its support is the ellipse, not its box
+  c: vec2f,
+  Ji: vec4f,
+  rimOut: f32,
+  e0: vec3f,
+  e1: vec3f,
+  e2: vec3f,
+  ms: vec3f,
+}
+
+fn overlapSetup(p: u32) -> OverlapTest {
   let o = p * TRI_VEC4;
   let r1 = prims[o + 1u];
   let r2 = prims[o + 2u];
-  if (r2.w > 0.5) {
-    return true;   // point-like: the bounding box test is enough
+  var t: OverlapTest;
+  t.point = r2.w > 0.5;   // point-like: the bounding box test is enough
+  t.ellipse = t.point && r1.w > 0.0;
+  t.c = r1.xy;
+  t.Ji = vec4f(0.0);
+  t.rimOut = 0.0;
+  if (t.ellipse) {
+    t.Ji = prims[o + 4u];                    // maps pixels to the unit sun disk
+    t.rimOut = 1.0 + 0.5 * prims[o + 3u].w;   // the soft rim reaches this far in |u|
   }
+  t.e0 = r1.xyz;
+  t.e1 = vec3f(r1.w, r2.xy);
+  t.e2 = vec3f(-t.e0.x - t.e1.x, -t.e0.y - t.e1.y, 1.0 - t.e0.z - t.e1.z);
+  t.ms = vec3f(0.0);   // 0 without sun blur
+  if (!t.point && P.g.z > 0.5) {
+    t.ms = vec3f(prims[o + 9u].zw, prims[o + 11u].z);
+  }
+  return t;
+}
+
+fn tileOverlaps(t: OverlapTest, tx: i32, ty: i32) -> bool {
   let half = f32(TILE) * 0.5;
   let centre = vec2f(f32(tx), f32(ty)) * f32(TILE) + vec2f(half);
-  let e0 = r1.xyz;
-  let e1 = vec3f(r1.w, r2.xy);
-  let e2 = vec3f(-e0.x - e1.x, -e0.y - e1.y, 1.0 - e0.z - e1.z);
-  let es = array<vec3f, 3>(e0, e1, e2);
-  let ms = vec3f(prims[o + 9u].zw, prims[o + 11u].z);   // 0 without sun blur
-  for (var i = 0u; i < 3u; i++) {
-    let e = es[i];
-    let m = dot(e.xy, centre) + e.z + (abs(e.x) + abs(e.y)) * half + ms[i];
-    if (m < 0.0) {
-      return false;
+  if (t.point) {
+    if (!t.ellipse) {
+      return true;
     }
+    // the tile (a square of half-width half) against the ellipse, in the unit-disk frame
+    let d = centre - t.c;
+    let u0 = vec2f(dot(t.Ji.xy, d), dot(t.Ji.zw, d));
+    let reach = length(vec2f(abs(t.Ji.x) + abs(t.Ji.y), abs(t.Ji.z) + abs(t.Ji.w))) * half;
+    return length(u0) - reach <= t.rimOut;
   }
-  return true;
+  return dot(t.e0.xy, centre) + t.e0.z + (abs(t.e0.x) + abs(t.e0.y)) * half + t.ms.x >= 0.0
+      && dot(t.e1.xy, centre) + t.e1.z + (abs(t.e1.x) + abs(t.e1.y)) * half + t.ms.y >= 0.0
+      && dot(t.e2.xy, centre) + t.e2.z + (abs(t.e2.x) + abs(t.e2.y)) * half + t.ms.z >= 0.0;
 }
 
 // Number of triangles in all grids
@@ -1236,7 +1287,7 @@ fn numTris() -> u32 {
   return gridN * gridN * 2u * u32(P.d.z) * 3u;
 }
 
-// ---- Entry: build each primitive record once and append it to the compact list ------------
+// ---- Entry: build each primitive record once, append it to the compact list and count its tiles ----
 @compute @workgroup_size(64)
 fn primBuild(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let idx = gid.y * nw.x * 64u + gid.x;
@@ -1255,20 +1306,13 @@ fn primBuild(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups)
   for (var k = 0u; k < TRI_VEC4; k++) {
     prims[p * TRI_VEC4 + k] = t.r[k];
   }
-}
-
-// ---- Entry: count primitives per tile ---------------------------------------------
-@compute @workgroup_size(64)
-fn binCount(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
-  let idx = gid.y * nw.x * 64u + gid.x;
-  if (idx >= primCount()) {
-    return;
-  }
-  let tr = primTileRange(idx);
-  let ntx = i32(numTiles().x);
+  // count the primitive in every tile it reaches (binFill lists it there after the prefix sum)
+  let tr = primTileRange(p);
+  let ntx = i32(nt.x);
+  let ov = overlapSetup(p);
   for (var ty = tr.y; ty <= tr.w; ty++) {
     for (var tx = tr.x; tx <= tr.z; tx++) {
-      if (tileOverlaps(idx, tx, ty)) {
+      if (tileOverlaps(ov, tx, ty)) {
         atomicAdd(&tileCount[u32(ty * ntx + tx)], 1u);
       }
     }
@@ -1324,9 +1368,10 @@ fn binFill(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
   let nt = numTiles();
   let T = nt.x * nt.y;
   let cap = u32(P.h.x);
+  let ov = overlapSetup(idx);
   for (var ty = tr.y; ty <= tr.w; ty++) {
     for (var tx = tr.x; tx <= tr.z; tx++) {
-      if (!tileOverlaps(idx, tx, ty)) {
+      if (!tileOverlaps(ov, tx, ty)) {
         continue;
       }
       let tile = u32(ty) * nt.x + u32(tx);
@@ -1392,36 +1437,15 @@ fn diskEdgeArea(a: vec2f, b: vec2f) -> f32 {
   let t2 = clamp((-B + sq) / A, 0.0, 1.0);
   let p1 = a + d * t1;
   let p2 = a + d * t2;
-  return diskSector(a, p1) + 0.5 * (p1.x * p2.y - p1.y * p2.x) + diskSector(p2, b);
-}
-
-// Keep the part of the polygon with nrm . u <= d (Sutherland-Hodgman)
-fn clipPolygon(poly: ptr<function, array<vec2f, 12>>, count: ptr<function, u32>, nrm: vec2f, d: f32) {
-  let n = *count;
-  if (n == 0u || dot(nrm, nrm) < 1.0e-12) {
-    if (d < 0.0) {
-      *count = 0u;
-    }
-    return;
+  // the arcs (atan2) only where an end lies outside the disk
+  var area = 0.5 * (p1.x * p2.y - p1.y * p2.x);
+  if (t1 > 0.0) {
+    area += diskSector(a, p1);
   }
-  var out: array<vec2f, 12>;
-  var k = 0u;
-  for (var i = 0u; i < n; i++) {
-    let a = (*poly)[i];
-    let b = (*poly)[(i + 1u) % n];
-    let da = dot(nrm, a) - d;
-    let db = dot(nrm, b) - d;
-    if (da <= 0.0) {
-      out[k] = a;
-      k++;
-    }
-    if ((da <= 0.0) != (db <= 0.0)) {
-      out[k] = a + (b - a) * (da / (da - db));
-      k++;
-    }
+  if (t2 < 1.0) {
+    area += diskSector(p2, b);
   }
-  *poly = out;
-  *count = k;
+  return area;
 }
 
 // Fraction of the sun disk for which the pixel is covered and passes the clipping. Every
@@ -1431,6 +1455,7 @@ fn clipPolygon(poly: ptr<function, array<vec2f, 12>>, count: ptr<function, u32>,
 // (all three edges blurred) covers the sun offsets of the triangle {Wj_i . u <= w_i}: its
 // vertices are known, so it starts from that triangle instead (no clipping without clip
 // constraints).
+// The clipping half-planes {cK . u <= dK}, at most 5, are kept as a queue in scalars (c0 / d0 first)
 fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, apUy: vec2f, translated: bool, clipFree: bool) -> f32 {
   var cn: array<vec2f, 5>;
   var cd: array<f32, 5>;
@@ -1472,9 +1497,11 @@ fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, ap
   if (na == 1u) {
     return diskFraction(cd[0], cn[0]);
   }
-  var poly: array<vec2f, 12>;
+  // Two halves of one array: the clipper reads one and writes the other (no array copies)
+  var poly: array<vec2f, 24>;
   var n = 4u;
   var k0 = 0u;
+  var src = 0u;
   let det = Ws[1].x * Ws[2].y - Ws[1].y * Ws[2].x;
   if (translated && ne >= 2u && abs(det) > 1.0e-8) {
     let v0 = vec2f(w.y * Ws[2].y - w.z * Ws[1].y, Ws[1].x * w.z - Ws[2].x * w.y) / det;
@@ -1496,13 +1523,45 @@ fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, ap
     poly[3] = vec2f(-1.0, 1.0);
   }
   for (var k = k0; k < na; k++) {
-    clipPolygon(&poly, &n, cn[k], cd[k]);
+    // keep the part with cn . u <= cd (Sutherland-Hodgman)
+    let nrm = cn[k];
+    let d = cd[k];
+    if (n == 0u || dot(nrm, nrm) < 1.0e-12) {
+      if (d < 0.0) {
+        n = 0u;
+      }
+      continue;
+    }
+    let dst = 12u - src;
+    var m = 0u;
+    for (var i = 0u; i < n; i++) {
+      let a = poly[src + i];
+      let b = poly[src + (i + 1u) % n];
+      let da = dot(nrm, a) - d;
+      let db = dot(nrm, b) - d;
+      if (da <= 0.0) {
+        poly[dst + m] = a;
+        m++;
+      }
+      if ((da <= 0.0) != (db <= 0.0)) {
+        poly[dst + m] = a + (b - a) * (da / (da - db));
+        m++;
+      }
+    }
+    src = dst;
+    n = m;
   }
   var area = 0.0;
   for (var i = 0u; i < n; i++) {
-    area += diskEdgeArea(poly[i], poly[(i + 1u) % n]);
+    area += diskEdgeArea(poly[src + i], poly[src + (i + 1u) % n]);
   }
   return clamp(abs(area) * 0.318309886, 0.0, 1.0);
+}
+
+// The cell flags, computed once per cell by pyramid and kept in the spare w of the first
+// vertex's fourth record (the neighbour lookups of triInfo would otherwise walk the pyramid again)
+fn cellFlag(base: u32, vps: u32, ci: u32, cj: u32) -> bool {
+  return verts[(base + cj * vps + ci) * VERT_VEC4 + 4u].w > 0.5;
 }
 
 // Is the cell drawn as triangles (not as a pyramid splat, and not empty)? Mirrors buildTri.
@@ -1543,6 +1602,9 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
     let rim = rimProfile(length(u), r3.w);
     if (rim <= 0.0) {
       return 0.0;
+    }
+    if (r3.x < -1.0e8) {
+      return r1.z / r1.w * rim;   // clipping is already in the energy (pyramid nodes, clear triangles)
     }
     let r8 = sTri[o + 8u];
     let r9 = sTri[o + 9u];
@@ -1615,6 +1677,11 @@ fn tilePlane(o: u32, lo: vec2f, hi: vec2f) -> vec4f {
   let none = vec4f(-1.0, 0.0, 0.0, 0.0);
   let r2 = sTri[o + 2u];
   if (r2.z < 0.0) {
+    return none;
+  }
+  // a primitive whose box is smaller than the tile cannot cover it
+  let box = sTri[o];
+  if (box.z - box.x < hi.x - lo.x || box.w - box.y < hi.y - lo.y) {
     return none;
   }
   let corners = array<vec2f, 4>(lo, vec2f(hi.x, lo.y), hi, vec2f(lo.x, hi.y));
@@ -1727,6 +1794,25 @@ fn planeAdd(i: u32, v: f32) {
   }
 }
 
+// Element t of this thread's share of the batch starting at list position b (zero past the end)
+fn fetchRec(b: u32, end: u32, recLen: u32, li: u32, t: u32) -> vec4f {
+  let n = min(GATHER_BATCH, end - min(b, end));
+  let e = li + t * TILE * TILE;
+  if (e >= n * recLen) {
+    return vec4f(0.0);
+  }
+  let k = e / recLen;
+  return prims[tileList[b + k] * TRI_VEC4 + (e - k * recLen)];
+}
+
+fn storeRec(v: vec4f, n: u32, recLen: u32, li: u32, t: u32) {
+  let e = li + t * TILE * TILE;
+  if (e < n * recLen) {
+    let k = e / recLen;
+    sTri[k * TRI_VEC4 + (e - k * recLen)] = v;
+  }
+}
+
 @compute @workgroup_size(${GATHER_TILE}, ${GATHER_TILE})
 fn gather(@builtin(workgroup_id) wid: vec3u,
           @builtin(local_invocation_id) lid: vec3u,
@@ -1759,6 +1845,11 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
   let EMPTY = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);
   // without sun blur only the first 7 vec4f of a record are used
   let recLen = select(7u, TRI_VEC4, P.g.z > 0.5);
+  // The batch's records are fetched one batch ahead into registers (3 vec4 per thread cover
+  // GATHER_BATCH * TRI_VEC4 records), so their latency hides behind the previous batch's shading.
+  var pre0 = fetchRec(range.x, range.y, recLen, li, 0u);
+  var pre1 = fetchRec(range.x, range.y, recLen, li, 1u);
+  var pre2 = fetchRec(range.x, range.y, recLen, li, 2u);
   for (var b = range.x; b < range.y; b += GATHER_BATCH) {
     let n = min(GATHER_BATCH, range.y - b);
     if (li < NUM_BANDS) {
@@ -1767,12 +1858,10 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     if (li == 0u) {
       atomicStore(&sCoarseN, 0u);
     }
-    // the whole workgroup copies the batch (coalesced)
-    for (var e = li; e < n * recLen; e += TILE * TILE) {
-      let k = e / recLen;
-      let c = e - k * recLen;
-      sTri[k * TRI_VEC4 + c] = prims[tileList[b + k] * TRI_VEC4 + c];
-    }
+    // the whole workgroup stores the batch (coalesced)
+    storeRec(pre0, n, recLen, li, 0u);
+    storeRec(pre1, n, recLen, li, 1u);
+    storeRec(pre2, n, recLen, li, 2u);
     workgroupBarrier();
     if (li < n) {
       let r2 = sTri[li * TRI_VEC4 + 2u];
@@ -1804,7 +1893,24 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
         let y1 = min(floor(bb.w - tileLo.y - 0.5), f32(TILE - 1u));
         if (x0 <= x1 && y0 <= y1) {
           let rowsPerBand = BAND_THREADS / TILE;
+          // triangles: edge planes, pushed out by the sun reach; a band is listed only if its
+          // rectangle of pixels can touch the triangle
+          let tri = r2.w < 0.5;
+          let r1 = sTri[li * TRI_VEC4 + 1u];
+          let es = array<vec3f, 3>(r1.xyz, vec3f(r1.w, r2.xy), vec3f(-r1.x - r1.w, -r1.y - r2.x, 1.0 - r1.z - r2.y));
+          let ms = select(vec3f(0.0), vec3f(sTri[li * TRI_VEC4 + 9u].zw, sTri[li * TRI_VEC4 + 11u].z), P.g.z > 0.5);
+          let halfBand = vec2f(0.5 * f32(TILE), 0.5 * f32(rowsPerBand));
           for (var bd = u32(y0) / rowsPerBand; bd <= u32(y1) / rowsPerBand; bd++) {
+            if (tri) {
+              let c = tileLo + vec2f(halfBand.x, (f32(bd) + 0.5) * f32(rowsPerBand));
+              var hit = true;
+              for (var e = 0u; e < 3u; e++) {
+                hit = hit && dot(es[e].xy, c) + es[e].z + dot(abs(es[e].xy), halfBand) + ms[e] >= 0.0;
+              }
+              if (!hit) {
+                continue;
+              }
+            }
             let slot = atomicAdd(&sBandN[bd], 1u);
             sBand[bd * GATHER_BATCH + slot] = li;
           }
@@ -1812,30 +1918,48 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
       }
     }
     workgroupBarrier();
-    // smooth primitives: each warp takes every NUM_BANDS-th, its first 25 lanes the lattice
-    if (lane < 25u && P.g.z > 0.5) {
-      let lp = tileLo + vec2f(f32(lane % 5u), f32(lane / 5u)) * (f32(TILE) * 0.25);
-      let cnt = atomicLoad(&sCoarseN);
-      for (var i = band; i < cnt; i += NUM_BANDS) {
-        let k = sCoarseIdx[i];
-        let bb = sTri[k * TRI_VEC4];
-        if (lp.x < bb.x || lp.y < bb.y || lp.x > bb.z || lp.y > bb.w) {
-          continue;
+    // start fetching the next batch (consumed at the top of the next iteration)
+    pre0 = fetchRec(b + GATHER_BATCH, range.y, recLen, li, 0u);
+    pre1 = fetchRec(b + GATHER_BATCH, range.y, recLen, li, 1u);
+    pre2 = fetchRec(b + GATHER_BATCH, range.y, recLen, li, 2u);
+    // One loop, so shadeTri is inlined once (two call sites double the register pressure and
+    // the code of the kernel, which costs far more than the loop's few extra selects): first this
+    // warp's share of the smooth primitives (every NUM_BANDS-th; their first 25 lanes evaluate the
+    // lattice), then the primitives listed for its band of rows (every lane its own pixel).
+    {
+      var nL = 0u;
+      if (P.g.z > 0.5) {
+        let cntC = atomicLoad(&sCoarseN);
+        if (cntC > band) {
+          nL = (cntC - band + NUM_BANDS - 1u) / NUM_BANDS;
         }
-        let ch = u32(sTri[k * TRI_VEC4 + 2u].z);
-        lat[ch] += shadeTri(k, lp);
       }
-    }
-    if (inside) {
-      let cnt = atomicLoad(&sBandN[band]);
-      for (var i = 0u; i < cnt; i++) {
-        let k = sBand[band * GATHER_BATCH + i];
-        let bb = sTri[k * TRI_VEC4];
-        if (p.x < bb.x || p.y < bb.y || p.x > bb.z || p.y > bb.w) {
+      let nP = atomicLoad(&sBandN[band]);
+      let lp = tileLo + vec2f(f32(lane % 5u), f32(lane / 5u)) * (f32(TILE) * 0.25);
+      for (var i = 0u; i < nL + nP; i++) {
+        let isLat = i < nL;
+        if (select(!inside, lane >= 25u, isLat)) {
           continue;
         }
-        let ch = u32(sTri[k * TRI_VEC4 + 2u].z);
-        col[ch] += shadeTri(k, p);
+        var k: u32;
+        if (isLat) {
+          k = sCoarseIdx[band + i * NUM_BANDS];
+        } else {
+          k = sBand[band * GATHER_BATCH + (i - nL)];
+        }
+        let q = select(p, lp, isLat);
+        let bb = sTri[k * TRI_VEC4];
+        if (q.x < bb.x || q.y < bb.y || q.x > bb.z || q.y > bb.w) {
+          continue;
+        }
+        // channel as a mask (a dynamic index into a vec3 goes through memory)
+        let ch = sTri[k * TRI_VEC4 + 2u].z;
+        let v = shadeTri(k, q) * vec3f(f32(ch < 0.5), f32(ch > 0.5 && ch < 1.5), f32(ch > 1.5));
+        if (isLat) {
+          lat += v;
+        } else {
+          col += v;
+        }
       }
     }
     workgroupBarrier();
