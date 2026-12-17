@@ -2157,6 +2157,28 @@ fn scene(dir: vec3f) -> vec3f {
   }
   return col;
 }
+// Procedural sky + sun + fogged checkerboard ground plane
+// fn scene(dir: vec3f) -> vec3f {
+//   let sunDir = U[3].xyz;
+//   let cosSun = dot(dir, sunDir);
+//   var col = vec3f(0.0);
+
+//   if (dir.y >= 0.0) {
+//     // Sky gradient + solar glow + sun disk
+//     col = mix(vec3f(0.62, 0.74, 0.95), vec3f(0.14, 0.30, 0.68), sqrt(dir.y)) + vec3f(1.0, 0.8, 0.5) * pow(max(cosSun, 0.0), 64.0) * 0.3;
+//     if (cosSun > U[3].w) {
+//       col = vec3f(60.0, 55.0, 45.0);
+//     }
+//   } else {
+//     // Intersect ground plane at y = 0
+//     let t = -U[6].y / dir.y;
+//     let hitXZ = U[6].xz + dir.xz * t;
+//     let checker = f32((i32(floor(hitXZ.x)) + i32(floor(hitXZ.y))) & 1);
+//     col = mix(vec3f(0.22, 0.25, 0.19), vec3f(0.36, 0.40, 0.30), checker);
+//     col = mix(vec3f(0.70, 0.78, 0.90), col, exp(-t * 0.02)); // Distance fog
+//   }
+//   return col;
+// }
 
 @fragment
 fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
