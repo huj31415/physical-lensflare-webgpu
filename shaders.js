@@ -16,7 +16,7 @@ const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 //   c: x = iris radius, y = iris blade count, z = image width, w = image height
 //   d: x = sensor->pixel scale K, y = random seed, z = active ghost count, w = poly degree
 //   e: x = zone angle step, y = zone count, z = sensor z, w = energy multiplier
-//   f: x = surface count, y = jitter sample index, z = jitter passes, w = coating mode
+//   f: x = surface count, y = jitter sample index, z = jitter passes, w = coating mode (0 flat factor, 1 single layer, 2 multilayer table)
 //   g: x = frames already in the history (resolve), y = offset of the rho masks in `coefs`,
 //      z = grid sun-disk mode (0 = jitter the light per pass, 1 = single pass with traced
 //          sun derivatives, 2 = single pass with the fitted blur Jacobian), w = unused
@@ -153,12 +153,13 @@ ${WGSL_COMMON}
 
 const COAT = ${wgslFloat(COAT_FLAT)};
 const COAT_MIN_INDEX = ${wgslFloat(COAT_MIN_INDEX)};
+const COAT_LUT_N = ${COAT_LUT_N}u;
 const STEP_STRIDE = ${STEP_STRIDE}u;
 const FIT_STRIDE = ${FIT_STRIDE}u;
 const MASK_N = ${MASK_N}u;
 const VERT_VEC4 = ${VERT_VEC4}u;
 
-@group(0) @binding(1) var<storage, read> lens: array<vec4f>;       // 2 vec4f per surface: [z, radius, aperture, isIris], [nR, nG, nB, coatLambda0]
+@group(0) @binding(1) var<storage, read> lens: array<vec4f>;       // 2 vec4f per surface: [z, radius, aperture, isIris], [nR, nG, nB, coatLambda0]; then the coating table (below)
 @group(0) @binding(2) var<storage, read> steps: array<u32>;        // STEP_STRIDE u32 per ghost: [count, packed steps...]
 @group(0) @binding(3) var<storage, read> zones: array<vec4f>;      // 2 vec4f per zone: [xmin,xmax,ymin,ymax], [valid, rMin, 0, 0]
 @group(0) @binding(4) var<storage, read> coefs: array<f32>;        // polynomial fits, then rho masks (offset P.g.y)
@@ -215,6 +216,22 @@ fn coatedReflectance(cos0: f32, lambdaNm: f32, d1: f32, n0: f32, n1: f32, n2: f3
   return clamp(0.5 * (outS + outP), 0.0, 1.0);
 }
 
+// Multilayer coating (coating mode 2): reflectance table baked by the transfer matrix method (optics.js), stored in
+// the lens buffer after the surfaces: per (surface, side) a header vec4f [ccR, ccG, ccB, -] and COAT_LUT_N vec4f
+// [R, G, B, -] sampled uniformly in w = sqrt((cos^2 - cc^2) / (1 - cc^2)), cc = cosine of the critical angle (see buildCoatingLUT).
+// side 0: the light arrives from the side of surface k - 1, side 1: from the other side.
+fn coatLUT(elemIdx: u32, side: u32, cosI: f32, channel: u32) -> f32 {
+  let base0 = u32(P.f.x) * 2u + (elemIdx * 2u + side) * (COAT_LUT_N + 1u);
+  let cc = lens[base0][channel];                // cosine of the critical angle (0 if none)
+  if (cosI <= cc) {
+    return 1.0;                                 // total internal reflection
+  }
+  let w = sqrt(max(cosI * cosI - cc * cc, 0.0) / (1.0 - cc * cc));
+  let x = min(w, 1.0) * f32(COAT_LUT_N - 1u);
+  let i = min(u32(x), COAT_LUT_N - 2u);
+  return mix(lens[base0 + 1u + i][channel], lens[base0 + 2u + i][channel], x - f32(i));
+}
+
 // Exact sequential trace through one ghost's reflect/refract sequence.
 // Steps come from workgroup memory when every thread of the workgroup shares the ghost.
 fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: bool) -> TraceResult {
@@ -234,7 +251,8 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
   } else {
     stepCount = steps[base];
   }
-  let thinFilm = P.f.w > 0.5;
+  let thinFilm = P.f.w > 0.5;       // coating modes 1 and 2 are lossless in transmission
+  let multiLayer = P.f.w > 1.5;
   let lambdaNm = 650.0 - 100.0 * f32(channel);
 
   for (var i = 1u; i <= stepCount; i++) {
@@ -311,7 +329,9 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
     if ((mode & 2u) != 0u) {
       // Reflection
       var refl = fresnelR;
-      if (thinFilm) {
+      if (multiLayer) {
+        refl = coatLUT(elemIdx, mode & 1u, cosI, channel);
+      } else if (thinFilm) {
         let nCoat = max(sqrt(nBeforeG * elemIOR.y), COAT_MIN_INDEX);
         let d1 = elemIOR.w / (4.0 * nCoat);
         refl = coatedReflectance(cosI, lambdaNm, d1, n1, nCoat, n2);

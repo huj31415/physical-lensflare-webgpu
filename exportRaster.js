@@ -89,7 +89,7 @@ function flareRasterGlsl(M, cfg) {
 #define FLARE_CTL_LIST ${cfg.ctlList}u
 #define FLARE_CTL_TC ${cfg.ctlTC}u
 #define FLARE_CTL_TO ${cfg.ctlTO}u
-#define FLARE_COAT_MODE ${M.coatMode | 0}            // coating model the fit was made with (1 = thin film, 0 = flat factor)
+#define FLARE_COAT_MODE ${M.coatMode | 0}            // coating model the fit was made with (2 = multilayer table, 1 = single thin film, 0 = flat factor)
 
 // ---- Free to change
 // Grid vertices: 0 = from the polynomial fit (fast), 1 = exact trace through the lens surfaces
@@ -990,7 +990,9 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
 
     if ((mode & 2u) != 0u) {
       float refl = fresnelR;
-      if (thinFilm) {
+      if (FLARE_COAT_MODE == 2) {
+        refl = flareCoatReflectance(int(elemIdx), int(mode & 1u), cosI, int(channel));
+      } else if (thinFilm) {
         float nCoat = max(sqrt(nBeforeG * elemIOR.y), COAT_MIN_INDEX);
         refl = coatedReflectance(cosI, lambdaNm, elemIOR.w / (4.0 * nCoat), n1, nCoat, n2);
       }

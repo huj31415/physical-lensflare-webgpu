@@ -91,7 +91,8 @@
       accent-color: var(--acc)
     }
 
-    #ui input[type=number] {
+    #ui input[type=number],
+    #ui input[type=text] {
       width: 100%;
       box-sizing: border-box;
       background: transparent;
@@ -185,8 +186,12 @@
       </div>
       <div class="row">
         <label><input type="checkbox" id="acc" checked> Accumulate</label>
-        <label><input type="checkbox" id="coat" checked> Coating</label>
       </div>
+      <label title="Lens coating. Multilayer stacks use the transfer matrix method (thin-film interference of every layer, both polarisations, spectrally averaged per colour channel), baked into a reflectance table; changing it refits.">Coating<select id="coat">
+          <option value="flat">None (flat 15% of the Fresnel reflectance)</option>
+          <option value="single" selected>Single quarter-wave layer (analytic)</option>
+        </select></label>
+      <input type="text" id="coatCustom" value="1.38:1, 2.05:2, 1.65:1" hidden spellcheck="false" title="Layers from the air side: refractive index : optical thickness in quarter waves of the design wavelength (~550 nm), separated by commas. Example: 1.38:1, 2.05:2, 1.65:1">
       <div class="row">
         <label title="Fit the angular range of the light directions to the lens (until no ghost reaches the sensor any more). Off: give the range and the number of zones yourself; changing them refits."><input type="checkbox" id="zauto" checked> Auto zone range</label>
       </div>

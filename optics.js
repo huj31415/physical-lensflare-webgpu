@@ -6,7 +6,7 @@
 // ===========================================================================
 
 // ---- Configuration shared by the CPU fit and the WGSL code ----------------
-const WAVELENGTHS_NM = [650, 550, 450];        // R, G, B
+const WAVELENGTHS_NM = [620, 530, 470];        // R, G, B
 const SENSOR_WIDTH = 36;                       // mm
 // Off-axis angle slices ("zones") of the light direction. Every model carries its own zone layout
 // (M.NUM_ZONES, M.D_THETA, M.MAX_ZONE_ANGLE = D_THETA * (NUM_ZONES - 1)): with automatic zones the fit runs on
@@ -75,6 +75,32 @@ const COAT_FLAT = 0.15;         // legacy: flat multiplier on Fresnel reflectanc
 const COAT_MIN_INDEX = 1.38;    // MgF2, supplement: n1 = max(sqrt(n0*n2), 1.38)
 const COAT_LAMBDA0_NM = 550;    // quarter-wave design wavelength
 const COAT_SPREAD_NM = 40;      // per-surface variation so ghosts get different tints
+
+// Multilayer coatings (transfer matrix method). Coating modes of a model (M.coatMode):
+//   0 flat factor on the Fresnel reflectance, 1 single quarter-wave layer (analytic), 2 multilayer stack.
+// A stack is a list of layers [refractive index at 550 nm, optical thickness in quarter waves of the
+// surface's design wavelength], listed from the air side towards the glass. It goes on every surface
+// that has air on one side; cemented (glass-glass) surfaces stay uncoated. The reflectance of every
+// surface is baked into a lookup table over cos(incidence) that both the CPU and the GPU tracer read.
+const COAT_MULTI = 2;
+const COAT_LUT_N = 128;         // samples over cos(incidence) = 0..1
+const COAT_LUT_FLOATS = 4;      // per sample: [R, G, B, unused] (one vec4)
+const COAT_BAND_NM = 50;        // a colour channel averages the reflectance over +-50 nm around its wavelength
+const COAT_BAND_SAMPLES = 5;
+const COAT_MAX_LAYERS = 12;
+// Designs: `layers` are the starting thicknesses; with `tune` the thicknesses are re-optimised for the glass
+// of each surface (as real coatings are designed per element), starting from `layers` and every `alt` set.
+// Materials: MgF2 1.38, Al2O3 1.65, SiO2 1.46, ZrO2 2.05, TiO2 2.35 (index at 550 nm).
+const COAT_DESIGNS = {
+  mgf2:  { name: 'Single layer MgF2 (exact)', layers: [[1.38, 1]], tune: false },
+  two:   { name: '2 layers (MgF2 / ZrO2)', layers: [[1.38, 1], [2.05, 1.92]], tune: true },
+  three: { name: '3 layers (MgF2 / ZrO2 / Al2O3)', layers: [[1.38, 1], [2.05, 1.92], [1.65, 1.94]], tune: true,
+    alt: [[[1.38, 1], [2.05, 2], [1.65, 1]]] },
+  five:  { name: '5 layers (MgF2 / ZrO2 / SiO2 / TiO2 / Al2O3)', layers: [[1.38, 1], [2.05, 2.08], [1.46, 0.34], [2.35, 0.13], [1.65, 2.2]], tune: true,
+    alt: [[[1.38, 1], [2.05, 2], [1.46, 0.3], [2.35, 0.13], [1.65, 1]]] },
+};
+const COAT_TUNE_WL = [430, 480, 530, 580, 630, 680];
+const COAT_TUNE_COS = [1, Math.cos(30 * Math.PI / 180)];
 
 // Prevent ripples on rasterized ghosts
 const SPLAT_RIM = 1.5;     // splat soft-rim width, in point spacings (along the blur's minor axis)
@@ -184,6 +210,11 @@ function sphereSag(R, h) {
   return R - Math.sign(R) * Math.sqrt(Math.max(0, R * R - h * h));
 }
 
+// Index at wavelength wl for a material of index n at 550 nm (simple Cauchy-like model; air stays 1)
+function dispersedIndex(n, wl) {
+  return n > 1.0001 ? n + (n - 1) * 0.035 * ((550 / wl) ** 2 - 1) : 1;
+}
+
 // ---- Model: geometry, dispersion, ghost enumeration ------------------------
 function buildLensModel(datText, index) {
   const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText);
@@ -194,8 +225,7 @@ function buildLensModel(datText, index) {
   for (let k = 0; k < NUM_SURFACES; k++) Z_POS.push(Z_POS[k] + LENS[k][1]);
 
   // Dispersion-adjusted index per [channel][surface] (simple Cauchy-like model)
-  const IOR = WAVELENGTHS_NM.map(wl =>
-    LENS.map(s => (s[2] > 1.0001 ? s[2] + (s[2] - 1) * 0.035 * ((550 / wl) ** 2 - 1) : 1)));
+  const IOR = WAVELENGTHS_NM.map(wl => LENS.map(s => dispersedIndex(s[2], wl)));
 
   // Per-surface quarter-wave design wavelength
   const coatLambda0 = LENS.map((_, k) => COAT_LAMBDA0_NM + COAT_SPREAD_NM * Math.sin(2.39996 * (k + 1)));
@@ -228,7 +258,7 @@ function buildLensModel(datText, index) {
     PUPIL_SAG: sphereSag(LENS[0][0], LENS[0][3]),
     Z_POS, Z_SENSOR: Z_POS[NUM_SURFACES],
     IOR, coatLambda0, ghosts, NUM_GHOSTS: ghosts.length, GHOST_STEPS,
-    coatMode: 1, zones: null, coefs: null, maskBase: 0, fitMs: 0,
+    coatMode: 1, coatDesign: null, coatName: '', coatLUT: null, zones: null, coefs: null, maskBase: 0, fitMs: 0,
   };
 }
 
@@ -257,6 +287,210 @@ function coatedReflectance(cos0, lambdaNm, d1, n0, n1, n2) {
   const outS = rs01 * rs01 + ris * ris + 2 * rs01 * ris * c;
   const outP = rp01 * rp01 + rip * rip + 2 * rp01 * rip * c;
   return Math.min(1, Math.max(0, 0.5 * (outS + outP)));
+}
+
+// ---- Multilayer coating: transfer matrix method + lookup table ---------------
+// cos(theta) and admittance (s: n cos, p: n / cos) in a medium of index n for the in-plane wavenumber
+// kx = n0 sin(theta0). cos is real when the wave propagates and +i*b when it is evanescent (total
+// internal reflection); complex numbers are (re, im) pairs. Writes [cosRe, cosIm, etaRe, etaIm] to out.
+function tmmMedium(n, kx, pPol, out) {
+  const a = 1 - (kx / n) * (kx / n);
+  let cr = 0, ci = 0;
+  if (a >= 0) cr = Math.max(Math.sqrt(a), 1e-9); else ci = Math.sqrt(-a);
+  out[0] = cr; out[1] = ci;
+  if (pPol) {
+    const m = cr * cr + ci * ci;
+    out[2] = n * cr / m; out[3] = -n * ci / m;
+  } else {
+    out[2] = n * cr; out[3] = n * ci;
+  }
+}
+
+// Power reflectance of a lossless layer stack for one polarisation. cos0: cosine of the incidence
+// angle in the incident medium n0, ns: exit medium, nl[i] / dl[i]: index and thickness (nm) of layer i
+// counted from the incident side. Characteristic matrices: [B; C] = M_1 ... M_N [1; eta_s],
+// M = [[cos d, i sin d / eta], [i eta sin d, cos d]], d = 2 pi n d cos(theta) / lambda, r = (eta_0 B - C) / (eta_0 B + C).
+function tmmReflectance(cos0, lambdaNm, n0, ns, nl, dl, pPol) {
+  const sin0 = Math.sqrt(Math.max(0, 1 - cos0 * cos0));
+  const kx = n0 * sin0;
+  const m = [0, 0, 0, 0];
+  tmmMedium(n0, kx, pPol, m);
+  const eta0 = Math.max(m[2], 1e-9);
+  tmmMedium(ns, kx, pPol, m);
+  let Br = 1, Bi = 0, Cr = m[2], Ci = m[3];
+  const k0 = 2 * Math.PI / lambdaNm;
+  for (let j = nl.length - 1; j >= 0; j--) {
+    tmmMedium(nl[j], kx, pPol, m);
+    const x = k0 * nl[j] * dl[j] * m[0], y = k0 * nl[j] * dl[j] * m[1];
+    const ch = Math.cosh(y), sh = Math.sinh(y);
+    const cdr = Math.cos(x) * ch, cdi = -Math.sin(x) * sh;       // cos(delta)
+    const sdr = Math.sin(x) * ch, sdi = Math.cos(x) * sh;        // sin(delta)
+    const er = m[2], ei = m[3], e2 = er * er + ei * ei;
+    // i sin(d) / eta
+    const qr = (sdr * er + sdi * ei) / e2, qi = (sdi * er - sdr * ei) / e2;
+    const Pr = -qi, Pi = qr;
+    // i eta sin(d)
+    const wr = er * sdr - ei * sdi, wi = er * sdi + ei * sdr;
+    const Qr = -wi, Qi = wr;
+    const nBr = cdr * Br - cdi * Bi + Pr * Cr - Pi * Ci;
+    const nBi = cdr * Bi + cdi * Br + Pr * Ci + Pi * Cr;
+    const nCr = Qr * Br - Qi * Bi + cdr * Cr - cdi * Ci;
+    const nCi = Qr * Bi + Qi * Br + cdr * Ci + cdi * Cr;
+    Br = nBr; Bi = nBi; Cr = nCr; Ci = nCi;
+  }
+  const numR = eta0 * Br - Cr, numI = eta0 * Bi - Ci;
+  const denR = eta0 * Br + Cr, denI = eta0 * Bi + Ci;
+  return (numR * numR + numI * numI) / (denR * denR + denI * denI);
+}
+
+// Layers "n:quarterWaves, n:quarterWaves, ..." (air side first) -> [[n, qw], ...]; throws on bad input
+function parseCoatingLayers(text) {
+  const toks = String(text).split(/[,;\s]+/).filter(Boolean);
+  if (!toks.length) throw new Error('no layers');
+  if (toks.length > COAT_MAX_LAYERS) throw new Error(`at most ${COAT_MAX_LAYERS} layers`);
+  return toks.map(t => {
+    const [n, qw] = t.split(':').map(Number);
+    if (!(n >= 1.1 && n <= 4) || !(qw >= 0.05 && qw <= 12)) throw new Error(`bad layer "${t}" (index 1.1-4 : quarter waves 0.05-12)`);
+    return [n, qw];
+  });
+}
+
+// Re-optimises the layer thicknesses of a design for a glass of index nGlass behind air (mean reflectance
+// over the visible band at 0 and 30 degrees, plus a penalty on the worst case), Nelder-Mead from each
+// starting set. Quarter waves at 550 nm: the per-surface design wavelength only scales them afterwards.
+function tuneCoatingDesign(design, nGlass) {
+  const mats = design.layers.map(l => l[0]);
+  const cost = q => {
+    if (q.some(x => !(x >= 0.03 && x <= 5))) return 1e3;
+    let sum = 0, worst = 0;
+    for (const wl of COAT_TUNE_WL) {
+      const nl = mats.map(n => dispersedIndex(n, wl));
+      const d = mats.map((n, i) => q[i] * 550 / (4 * n));
+      const ns = dispersedIndex(nGlass, wl);
+      for (const c of COAT_TUNE_COS) {
+        const R = 0.5 * (tmmReflectance(c, wl, 1, ns, nl, d, false) + tmmReflectance(c, wl, 1, ns, nl, d, true));
+        sum += R; worst = Math.max(worst, R);
+      }
+    }
+    return sum / (COAT_TUNE_WL.length * COAT_TUNE_COS.length) + 0.1 * worst;
+  };
+  let best = null;
+  for (const start of [design.layers, ...(design.alt || [])]) {
+    const r = nelderMead(cost, start.map(l => l[1]), 0.25, 160);
+    if (!best || r.value < best.value) best = r;
+  }
+  return best.x;
+}
+
+// Minimal Nelder-Mead minimiser: x0 start, step initial simplex size. Returns { x, value }.
+function nelderMead(fn, x0, step, maxIter) {
+  const n = x0.length;
+  let P = [x0.slice()];
+  for (let i = 0; i < n; i++) { const p = x0.slice(); p[i] += step; P.push(p); }
+  let V = P.map(fn);
+  const lerp = (a, b, t) => a.map((x, j) => x + t * (b[j] - x));
+  for (let it = 0; it < maxIter; it++) {
+    const order = V.map((_, i) => i).sort((a, b) => V[a] - V[b]);
+    P = order.map(i => P[i]); V = order.map(i => V[i]);
+    if (V[n] - V[0] < 1e-9) break;
+    const c = P[0].map((_, j) => P.slice(0, n).reduce((s, p) => s + p[j], 0) / n);
+    const refl = lerp(P[n], c, 2), vr = fn(refl);
+    if (vr < V[0]) {
+      const exp = lerp(P[n], c, 3), ve = fn(exp);
+      if (ve < vr) { P[n] = exp; V[n] = ve; } else { P[n] = refl; V[n] = vr; }
+    } else if (vr < V[n - 1]) {
+      P[n] = refl; V[n] = vr;
+    } else {
+      const con = lerp(P[n], c, 0.5), vc = fn(con);
+      if (vc < V[n]) { P[n] = con; V[n] = vc; }
+      else for (let i = 1; i <= n; i++) { P[i] = lerp(P[0], P[i], 0.5); V[i] = fn(P[i]); }
+    }
+  }
+  const b = V.indexOf(Math.min(...V));
+  return { x: P[b], value: V[b] };
+}
+
+// Reflectance table of every surface for both incidence sides. Curve (k, side) is COAT_LUT_N + 1 vec4:
+// a header [ccR, ccG, ccB, 0], then COAT_LUT_N samples [R, G, B, 0] of the reflectance (mean of s and p,
+// averaged over the channel's spectral band). side 0: the light arrives from the side of surface k - 1
+// (n1 = n before), side 1: from the other side. Coated: surfaces with air on exactly one side; the stack
+// is deposited on the glass (the first layer faces the air).
+// Channel ch is sampled at w = i / (N - 1), w^2 = (c^2 - cc^2) / (1 - cc^2), c = cos(incidence) and cc the
+// cosine of the critical angle (0 when there is none; the smallest over the band). Below cc the light is
+// totally reflected (R = 1); above it R is a smooth function of w, so the table resolves the sharp edge of
+// total internal reflection that a table uniform in c would smear.
+function buildCoatingLUT(M) {
+  const N = COAT_LUT_N, F = COAT_LUT_FLOATS, S = COAT_BAND_SAMPLES;
+  const lut = new Float32Array(M.NUM_SURFACES * 2 * (N + 1) * F);
+  const tuned = new Map();      // glass index -> layers tuned for it
+  M.coatLayersUsed = [];        // per surface (diagnostics / export): the layers [n, quarter waves] from the air side, or null
+  for (let k = 0; k < M.NUM_SURFACES; k++) {
+    if (k === M.IRIS_IDX) continue;
+    const nA = k ? M.LENS[k - 1][2] : 1, nB = M.LENS[k][2];
+    const airA = nA <= 1.0001, airB = nB <= 1.0001;
+    let layers = [];
+    if (airA !== airB && M.coatDesign) {
+      const glass = airA ? nB : nA;
+      const key = glass.toFixed(4);
+      if (!tuned.has(key)) {
+        const d = M.coatDesign;
+        const qw = d.tune ? tuneCoatingDesign(d, glass) : d.layers.map(l => l[1]);
+        tuned.set(key, d.layers.map((l, i) => [l[0], qw[i]]));
+      }
+      layers = tuned.get(key);                                   // air side first
+      if (!airA) layers = layers.slice().reverse();              // order from A to B
+    }
+    M.coatLayersUsed[k] = layers.length ? (airA ? layers : layers.slice().reverse()).map(l => l.slice()) : null;
+    for (let side = 0; side < 2; side++) {
+      const stack = side ? layers.slice().reverse() : layers;
+      const n0 = side ? nB : nA, ns = side ? nA : nB;
+      const d = stack.map(([n, qw]) => qw * M.coatLambda0[k] / (4 * n));
+      const o0 = (k * 2 + side) * (N + 1) * F;
+      for (let ch = 0; ch < 3; ch++) {
+        const wls = [], nl = [], n0w = [], nsw = [];
+        let cc = 1;
+        for (let s = 0; s < S; s++) {
+          const wl = WAVELENGTHS_NM[ch] + COAT_BAND_NM * (2 * s / (S - 1) - 1);
+          wls.push(wl);
+          nl.push(stack.map(([n]) => dispersedIndex(n, wl)));
+          n0w.push(dispersedIndex(n0, wl)); nsw.push(dispersedIndex(ns, wl));
+          cc = Math.min(cc, n0w[s] > nsw[s] ? Math.sqrt(1 - (nsw[s] / n0w[s]) ** 2) : 0);
+        }
+        lut[o0 + ch] = cc;
+        for (let i = 0; i < N; i++) {
+          const w = i / (N - 1);
+          const c = Math.max(Math.sqrt(cc * cc + w * w * (1 - cc * cc)), 1e-6);
+          let R = 0;
+          for (let s = 0; s < S; s++) {
+            R += 0.5 * (tmmReflectance(c, wls[s], n0w[s], nsw[s], nl[s], d, false) + tmmReflectance(c, wls[s], n0w[s], nsw[s], nl[s], d, true));
+          }
+          lut[o0 + (1 + i) * F + ch] = R / S;
+        }
+      }
+    }
+  }
+  return lut;
+}
+
+// Selects the coating model of M (before fitting): mode 0 flat factor, 1 single layer, 2 multilayer
+// (design: { name, layers, tune, alt } as in COAT_DESIGNS, or a custom stack with tune = false)
+function setModelCoating(M, mode, design = null) {
+  M.coatMode = mode;
+  M.coatDesign = mode === COAT_MULTI ? design : null;
+  M.coatName = mode === COAT_MULTI ? design.name : '';
+  M.coatLUT = mode === COAT_MULTI ? buildCoatingLUT(M) : null;
+}
+
+// Reflectance of surface k (incidence side `side`) at cos(incidence) c, colour channel ch
+function coatLUTReflectance(lut, k, side, c, ch) {
+  const o0 = (k * 2 + side) * (COAT_LUT_N + 1) * COAT_LUT_FLOATS;
+  const cc = lut[o0 + ch];
+  if (c <= cc) return 1;                                              // total internal reflection
+  const w = Math.sqrt(Math.max(c * c - cc * cc, 0) / (1 - cc * cc));
+  const x = Math.min(w, 1) * (COAT_LUT_N - 1);
+  const i = Math.min(Math.floor(x), COAT_LUT_N - 2), f = x - i;
+  const o = o0 + (1 + i) * COAT_LUT_FLOATS + ch;
+  return lut[o] + (lut[o + COAT_LUT_FLOATS] - lut[o]) * f;
 }
 
 // ---- CPU ray tracer (fitting only; mirrors trace() in the compute shader) ---
@@ -317,12 +551,14 @@ function traceCPU(M, seq, ch, px, py, dx, dy, dz) {
         const nCoat = Math.max(Math.sqrt(nBeforeG * IOR[1][k]), COAT_MIN_INDEX);
         const d1 = M.coatLambda0[k] / (4 * nCoat);
         Rf = coatedReflectance(cosI, WAVELENGTHS_NM[ch], d1, n1, nCoat, n2);
+      } else if (coatMode === COAT_MULTI) {
+        Rf = coatLUTReflectance(M.coatLUT, k, mode & 1, cosI, ch);
       }
       tau *= Rf;
       dx += 2 * cosI * nx; dy += 2 * cosI * ny; dz += 2 * cosI * nz;
     } else {
       if (sin2T >= 1) return null;
-      if (coatMode !== 1) tau *= 1 - Rf;
+      if (coatMode === 0) tau *= 1 - Rf;
       const factor = eta * cosI - cosT;
       dx = eta * dx + factor * nx; dy = eta * dy + factor * ny; dz = eta * dz + factor * nz;
     }

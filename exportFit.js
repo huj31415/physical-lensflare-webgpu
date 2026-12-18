@@ -53,6 +53,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
     ['SUNJ', nGZ * SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
     ['LENS', M.NUM_SURFACES * 8, 'per surface: [z, radius, semi-aperture, is iris], [n R, n G, n B, coating lambda0 nm]'],
     ['STEPS', nG * STEP_STRIDE, `per ghost: [count, packed steps...] (bits 0-7 surface, bit 8 reversed, bit 9 reflect)`],
+    ['COATLUT', M.coatLUT ? M.coatLUT.length : 0, `multilayer coating table (empty unless COAT_MODE = 2): per surface and incidence side ${COAT_LUT_N + 1} texels, a header [cos of the critical angle R, G, B, 0] then ${COAT_LUT_N} samples [R, G, B, 0] of the reflectance at w = i / ${COAT_LUT_N - 1}, w^2 = (cos^2 - cc^2) / (1 - cc^2)`],
   ];
   const offsets = {};
   let total = 0;
@@ -87,6 +88,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
       data[dst + T * 4 + T] = M.coefs[src + POLY_OUTPUTS * POLY_TERMS];  // log(tau) clamp
     }
   }
+  if (M.coatLUT) data.set(M.coatLUT, offsets.COATLUT);
   M.LENS.forEach((s, k) => {
     data.set([M.Z_POS[k], s[0], s[3], k === M.IRIS_IDX ? 1 : 0,
       M.IOR[0][k], M.IOR[1][k], M.IOR[2][k], M.coatLambda0[k]], offsets.LENS + k * 8);
@@ -111,6 +113,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
     PUPIL_RADIUS: M.PUPIL_RADIUS, Z_SENSOR: M.Z_SENSOR, FOCAL_LENGTH: M.FOCAL_LENGTH,
     SENSOR_WIDTH, ROI: M.roi, SUN_ANGULAR_RADIUS: typeof SUN_ANGULAR_RADIUS !== 'undefined' ? SUN_ANGULAR_RADIUS : 0.0047,
     WAVELENGTHS_NM,
+    COAT_MODE: M.coatMode | 0, COAT_LUT_N,
   };
   const manifest = {
     name, generator: 'Lens flare ghost lab', precision,
@@ -118,6 +121,11 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
       bytes: bin.byteLength, addressing: 'float i -> texel (floor(i/4) % width, floor(i/4) / width), component i % 4' },
     sections: Object.fromEntries(sections.map(([key, size, desc]) => [key, { offsetFloats: offsets[key], sizeFloats: size, offsetTexels: offsets[key] / 4, layout: desc }])),
     constants: consts,
+    coating: {
+      mode: M.coatMode | 0,
+      description: ['flat factor on the Fresnel reflectance', 'single quarter-wave layer (analytic)', M.coatName + ' (transfer matrix method)'][M.coatMode | 0],
+      layersPerSurface: M.coatLayersUsed || null,   // [index at 550 nm, quarter waves of the surface's coating lambda0] from the air side; null = uncoated
+    },
     ghosts: M.ghosts.map((s, g) => ({ index: g, surfaces: s, score: M.ghostScore ? M.ghostScore[g] : 0 })),
   };
 
@@ -190,6 +198,8 @@ function flareGlsl(name, precision, width, height, offsets, c, binName) {
 #define FLARE_OFS_SUNJ ${offsets.SUNJ}
 #define FLARE_OFS_LENS ${offsets.LENS}
 #define FLARE_OFS_STEPS ${offsets.STEPS}
+#define FLARE_OFS_COATLUT ${offsets.COATLUT}
+#define FLARE_COAT_LUT_N ${c.COAT_LUT_N}
 
 uniform sampler2D FLARE_DATA;
 
@@ -320,6 +330,17 @@ bool flareIrisOK(vec2 a, float r, float blades) {
 // Lens surface k: [z, radius, semi-aperture, is iris], [n R, n G, n B, coating lambda0 nm]
 vec4 flareLensA(int k) { return flareTexel((FLARE_OFS_LENS >> 2) + k * 2); }
 vec4 flareLensB(int k) { return flareTexel((FLARE_OFS_LENS >> 2) + k * 2 + 1); }
+// Multilayer coating (data made with coating mode 2, transfer matrix method): reflectance of surface k for
+// light arriving from the side of surface k - 1 (side 0) or the other side (side 1), at cos(incidence) cosI
+float flareCoatReflectance(int k, int side, float cosI, int channel) {
+  int base = (FLARE_OFS_COATLUT >> 2) + (k * 2 + side) * (FLARE_COAT_LUT_N + 1);
+  float cc = flareTexel(base)[channel];            // cosine of the critical angle (0 if none)
+  if (cosI <= cc) return 1.0;                      // total internal reflection
+  float w = sqrt(max(cosI * cosI - cc * cc, 0.0) / (1.0 - cc * cc));
+  float x = min(w, 1.0) * float(FLARE_COAT_LUT_N - 1);
+  int i = min(int(x), FLARE_COAT_LUT_N - 2);
+  return mix(flareTexel(base + 1 + i)[channel], flareTexel(base + 2 + i)[channel], x - float(i));
+}
 // Ghost g step i (0 = count): bits 0-7 surface, bit 8 reversed, bit 9 reflect
 int flareStep(int g, int i) { return int(flareFloat(FLARE_OFS_STEPS + g * FLARE_STEP_STRIDE + i) + 0.5); }
 `;

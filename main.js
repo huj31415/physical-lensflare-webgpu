@@ -215,7 +215,9 @@ const needsRefit = () => !isBusy && fullModel && fullModel.roi < fitRadiusMm() *
 function uploadModel(model) {
   [lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer].forEach(b => b && b.destroy());
 
-  const lensData = new Float32Array(model.NUM_SURFACES * 8);
+  // surfaces (2 vec4f each), then the multilayer coating table (coating mode 2; see optics.js)
+  const lensData = new Float32Array(model.NUM_SURFACES * 8 + (model.coatLUT ? model.coatLUT.length : 0));
+  if (model.coatLUT) lensData.set(model.coatLUT, model.NUM_SURFACES * 8);
   model.LENS.forEach((s, k) => {
     lensData.set([
       model.Z_POS[k], s[0], s[3], k === model.IRIS_IDX ? 1 : 0,
@@ -289,10 +291,20 @@ function applyGhostKeep() {
   rebuildBindGroups();
 }
 
+// Coating of the fit: flat Fresnel factor, analytic single layer, or a multilayer stack (transfer matrix
+// method, baked into a table the GPU tracer reads; the CPU tracer of the fit reads the same table)
+function selectCoating(model) {
+  const sel = $('coat').value;
+  if (sel === 'flat') setModelCoating(model, 0);
+  else if (sel === 'single') setModelCoating(model, 1);
+  else if (sel === 'custom') setModelCoating(model, COAT_MULTI, { name: 'custom stack', layers: parseCoatingLayers($('coatCustom').value), tune: false });
+  else setModelCoating(model, COAT_MULTI, COAT_DESIGNS[sel]);
+}
+
 // Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
 const zoneOptions = () => ({ auto: $('zauto').checked, maxDeg: getVal('zmax'), count: getVal('zcount') });
 function setFitControlsDisabled(disabled) {
-  ['lensSel', 'coat', 'zauto'].forEach(id => { $(id).disabled = disabled; });
+  ['lensSel', 'coat', 'coatCustom', 'zauto'].forEach(id => { $(id).disabled = disabled; });
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = disabled || $('zauto').checked; });
 }
 // Show the zone layout of the fitted model
@@ -306,7 +318,7 @@ async function loadLens(index) {
   setFitControlsDisabled(true);
   try {
     const model = buildLensModel(pbrtDatStrings[index], index);
-    model.coatMode = $('coat').checked ? 1 : 0;
+    selectCoating(model);
     const label = lensLabel(pbrtDatStrings[index], index);
     await fitGhostPolynomials(model, (done, total, what) => {
       $('info').textContent = `Fitting ${label}\n` + (what === 'zone' ? `searching zone ${done}/${total}` : `ghost ${done}/${total}`);
@@ -474,7 +486,7 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
 // Everything that changes the flare image (display-only settings are excluded).
 function stateSignature(ghostKey) {
   const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
-  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').checked, ghostKey]);
+  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').value, ghostKey]);
 }
 
 function renderFrame() {
@@ -529,6 +541,7 @@ function renderFrame() {
       ? `Isolated: surfaces [${M.ghosts[iso]}], brightness ${(100 * M.ghostScore[iso] / M.ghostScore[0]).toPrecision(2)}% of the brightest\n` : '';
     $('info').textContent =
       `Sun angle off axis ${sunAngleDeg.toFixed(1)}° (ghosts fitted up to ${(M.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}°, ${M.NUM_ZONES} zones)\n` +
+      `Coating: ${M.coatMode === 2 ? M.coatName + ' (transfer matrix)' : M.coatMode === 1 ? 'single layer' : 'flat factor'}\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
       `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
@@ -580,7 +593,21 @@ $('bench').onclick = async () => {
 $('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${lensLabel(t, i)}</option>`).join('');
 $('lensSel').value = DEFAULT_LENS;
 $('lensSel').onchange = () => loadLens(getVal('lensSel'));
-$('coat').onchange = () => loadLens(lensIndex);   // coating is baked into the polynomial fit
+// Coating selector: the designs of optics.js, then a custom stack. The coating is baked into the fit: any change refits.
+$('coat').insertAdjacentHTML('beforeend', Object.entries(COAT_DESIGNS).map(([key, d]) => `<option value="${key}">${d.name}</option>`).join('') +
+  '<option value="custom">Custom stack (index:quarter waves, air side first)</option>');
+$('coat').value = 'single';
+const showCustomCoating = () => { $('coatCustom').hidden = $('coat').value !== 'custom'; };
+$('coat').onchange = () => { showCustomCoating(); if (!isBusy) tryRefitCoating(); };
+$('coatCustom').onchange = () => { if (!isBusy && $('coat').value === 'custom') tryRefitCoating(); };
+function tryRefitCoating() {
+  if ($('coat').value === 'custom') {
+    try { parseCoatingLayers($('coatCustom').value); } catch (e) { $('info').dataset.b = '\nCustom coating not applied: ' + e.message; return; }
+  }
+  $('info').dataset.b = '';
+  loadLens(lensIndex);
+}
+showCustomCoating();
 // The zone layout is baked into the fit too: any change refits
 $('zauto').onchange = () => {
   if (isBusy) return;
