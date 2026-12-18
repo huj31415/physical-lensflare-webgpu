@@ -289,30 +289,43 @@ function applyGhostKeep() {
   rebuildBindGroups();
 }
 
+// Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
+const zoneOptions = () => ({ auto: $('zauto').checked, maxDeg: getVal('zmax'), count: getVal('zcount') });
+function setFitControlsDisabled(disabled) {
+  ['lensSel', 'coat', 'zauto'].forEach(id => { $(id).disabled = disabled; });
+  ['zmax', 'zcount'].forEach(id => { $(id).disabled = disabled || $('zauto').checked; });
+}
+// Show the zone layout of the fitted model
+function syncZoneInputs(model) {
+  $('zmax').value = +(model.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(2);
+  $('zcount').value = model.NUM_ZONES;
+}
+
 async function loadLens(index) {
   isBusy = true;
-  const select = $('lensSel');
-  select.disabled = $('coat').disabled = true;
+  setFitControlsDisabled(true);
   try {
     const model = buildLensModel(pbrtDatStrings[index], index);
     model.coatMode = $('coat').checked ? 1 : 0;
-    await fitGhostPolynomials(model, (g, n) => {
-      $('info').textContent = `Fitting ${lensLabel(pbrtDatStrings[index], index)}\nghost ${g}/${n}`;
-    }, { roi: fitRadiusMm() });
+    const label = lensLabel(pbrtDatStrings[index], index);
+    await fitGhostPolynomials(model, (done, total, what) => {
+      $('info').textContent = `Fitting ${label}\n` + (what === 'zone' ? `searching zone ${done}/${total}` : `ghost ${done}/${total}`);
+    }, { roi: fitRadiusMm(), zones: zoneOptions() });
     fullModel = model;
     lensIndex = index;
-    select.value = index;
+    $('lensSel').value = index;
+    syncZoneInputs(model);
     configureSlidersForLens(model);
     applyGhostKeep();
   } catch (e) {
     $('info').textContent = 'Lens load failed: ' + e.message;
     console.error(e);
-    select.value = lensIndex;
+    $('lensSel').value = lensIndex;
     isBusy = !fullModel;
-    select.disabled = $('coat').disabled = false;
+    setFitControlsDisabled(false);
     return;
   }
-  select.disabled = $('coat').disabled = false;
+  setFitControlsDisabled(false);
   isBusy = false;
   if (needsRefit()) loadLens(lensIndex);
 }
@@ -341,7 +354,7 @@ function packParams(method, jitterIdx, passes, frame, sunMode) {
     method === 1 || method === 3 ? 1 : 0, isGrid(method) ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
     getVal('iris'), getVal('blades'), width, height,
     pixelScale, frame.seed, frame.count, getVal('deg'),
-    D_THETA, NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
+    M.D_THETA, M.NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
     frame.accFrames, M.maskBase, sunMode, 0,
     TILE_LIST_CAP, M.sunJBase, PRIM_CAP, 0,
@@ -515,7 +528,7 @@ function renderFrame() {
     const isoInfo = iso >= 0 && iso < M.NUM_GHOSTS
       ? `Isolated: surfaces [${M.ghosts[iso]}], brightness ${(100 * M.ghostScore[iso] / M.ghostScore[0]).toPrecision(2)}% of the brightest\n` : '';
     $('info').textContent =
-      `Sun angle off axis ${sunAngleDeg.toFixed(1)}°\n` +
+      `Sun angle off axis ${sunAngleDeg.toFixed(1)}° (ghosts fitted up to ${(M.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}°, ${M.NUM_ZONES} zones)\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
       `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
@@ -568,6 +581,13 @@ $('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${le
 $('lensSel').value = DEFAULT_LENS;
 $('lensSel').onchange = () => loadLens(getVal('lensSel'));
 $('coat').onchange = () => loadLens(lensIndex);   // coating is baked into the polynomial fit
+// The zone layout is baked into the fit too: any change refits
+$('zauto').onchange = () => {
+  if (isBusy) return;
+  ['zmax', 'zcount'].forEach(id => { $(id).disabled = $('zauto').checked; });
+  if ($('zauto').checked) loadLens(lensIndex);   // switching to manual only unlocks the fields: the fit changes once a value does
+};
+$('zmax').onchange = $('zcount').onchange = () => { if (!isBusy && !$('zauto').checked) loadLens(lensIndex); };
 // Upload a lens prescription (.fx rows: radius thickness material [index vno] semi-aperture)
 $('lensFile').onchange = async e => {
   const file = e.target.files[0];

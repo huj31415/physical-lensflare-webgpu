@@ -42,7 +42,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
   const T = ((deg + 1) * (deg + 2)) / 2;                // terms of total degree <= deg
   const tauTexels = Math.ceil((T + 1) / 4);             // tau terms + log(tau) upper clamp
   const fitTexels = T + tauTexels;                      // per (ghost, zone, channel)
-  const nG = M.NUM_GHOSTS, nZ = NUM_ZONES, nGZ = nG * nZ;
+  const nG = M.NUM_GHOSTS, nZ = M.NUM_ZONES, nGZ = nG * nZ;
 
   // ---- sections (sizes in floats, all multiples of 4)
   const sections = [
@@ -105,7 +105,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
   }
 
   const consts = {
-    NUM_GHOSTS: nG, NUM_ZONES: nZ, D_THETA, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
+    NUM_GHOSTS: nG, NUM_ZONES: nZ, D_THETA: M.D_THETA, MAX_ZONE_ANGLE: M.MAX_ZONE_ANGLE, ZONES_AUTO: !!M.zoneAuto, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
     FIT_TEXELS: fitTexels, TAU_TEXELS: tauTexels, SUN_J_FLOATS, STEP_STRIDE,
     NUM_SURFACES: M.NUM_SURFACES, IRIS_IDX: M.IRIS_IDX, IRIS_MAX_RADIUS: M.LENS[M.IRIS_IDX][3],
     PUPIL_RADIUS: M.PUPIL_RADIUS, Z_SENSOR: M.Z_SENSOR, FOCAL_LENGTH: M.FOCAL_LENGTH,

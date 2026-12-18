@@ -2133,10 +2133,6 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
 
   let bb = zi.bb;
   let p = vec2f(mix(bb.x, bb.y, q.x), mix(bb.z, bb.w, q.y));
-  if (dot(p, p) > P.b.w * P.b.w) {
-    return;
-  }
-
   var sensorPos: vec2f;
   var aperturePos: vec2f;
   var rho: f32;

@@ -91,6 +91,16 @@
       accent-color: var(--acc)
     }
 
+    #ui input[type=number] {
+      width: 100%;
+      box-sizing: border-box;
+      background: transparent;
+      color: var(--fg);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 3px
+    }
+
     #ui select,
     #ui button {
       background: transparent;
@@ -176,6 +186,13 @@
       <div class="row">
         <label><input type="checkbox" id="acc" checked> Accumulate</label>
         <label><input type="checkbox" id="coat" checked> Coating</label>
+      </div>
+      <div class="row">
+        <label title="Fit the angular range of the light directions to the lens (until no ghost reaches the sensor any more). Off: give the range and the number of zones yourself; changing them refits."><input type="checkbox" id="zauto" checked> Auto zone range</label>
+      </div>
+      <div class="row">
+        <label>Max angle (°)<input type="number" id="zmax" min="5" max="85" step="1" value="50" disabled></label>
+        <label>Zones<input type="number" id="zcount" min="2" max="48" step="1" value="17" disabled></label>
       </div>
       <button id="bench">Benchmark all methods</button>
       <div class="row">

@@ -8,9 +8,15 @@
 // ---- Configuration shared by the CPU fit and the WGSL code ----------------
 const WAVELENGTHS_NM = [650, 550, 450];        // R, G, B
 const SENSOR_WIDTH = 36;                       // mm
-const NUM_ZONES = 17;                          // off-axis angle slices
-const MAX_ZONE_ANGLE = 50 * Math.PI / 180;     // covers the sun sliders' range
-const D_THETA = MAX_ZONE_ANGLE / (NUM_ZONES - 1);
+// Off-axis angle slices ("zones") of the light direction. Every model carries its own zone layout
+// (M.NUM_ZONES, M.D_THETA, M.MAX_ZONE_ANGLE = D_THETA * (NUM_ZONES - 1)): with automatic zones the fit runs on
+// a fixed angular step until no ghost can reach the sensor any more, otherwise the user gives both numbers.
+const DEFAULT_NUM_ZONES = 17;
+const DEFAULT_MAX_ZONE_DEG = 50;
+const AUTO_ZONE_STEP = DEFAULT_MAX_ZONE_DEG * Math.PI / 180 / (DEFAULT_NUM_ZONES - 1);   // automatic zones: 3.125 deg
+const AUTO_ZONE_CAP = 28 * AUTO_ZONE_STEP;     // automatic zones stop here at the latest (87.5 deg; light at 90 deg grazes the lens)
+const MAX_ZONES = 48;                          // manual zone count limit (GPU buffer size)
+const MAX_ZONE_DEG = 88;
 
 const STEP_STRIDE = 64;     // u32 per ghost in the step buffer (= workgroup size)
 const MAX_SURFACES = 32;    // lens table lives in 64 vec4 of workgroup memory
@@ -29,6 +35,18 @@ const SCAN_N = 33;
 const SCAN_FINE_N = 65;
 const REFINE_N = 25;
 const REFINE_ITERS = 2;
+
+// A ghost's pupil region moves smoothly with the light angle, so a zone is first searched around the box of its
+// neighbour (shifted by the previous step), which finds regions much smaller than the 1-mm cells of the blind scan.
+const SEED_N = 25;               // cells per axis of a seeded scan
+const SEED_CELL_FRAC = 0.35;     // ...but at most this fraction of the neighbour box (thin slivers)
+// Where a ghost's region ends (or starts) between two zones, the zone beyond it has no valid rays at all. Instead of
+// letting the ghost vanish at the last real zone, that zone is synthesised from the last real ones: the fit extrapolated
+// linearly in angle and an outline mask in which every node closes at the angle where its ray really leaves the ghost
+// (found by bisection on the exact trace), so the ghost shrinks away as it does in the real lens.
+const END_BISECT_STEPS = 6;
+const END_MIN_FRACTION = 1 / 32;
+const SYN_MASK_MAX_RAISE = 100;
 
 const FIT_N = 16;           // Chebyshev nodes per axis for the least-squares fit
 const MASK_N = 24;          // per-zone lookup grid of rho (ghost outline)
@@ -160,6 +178,12 @@ function parsePBRTLens(datText) {
   return { LENS, IRIS_IDX, FOCAL_LENGTH: -1.0 / u, BFD };
 }
 
+// z offset of a spherical surface of radius R at height h from its vertex (hemisphere if h >= |R|)
+function sphereSag(R, h) {
+  if (Math.abs(R) > 1e5) return 0;
+  return R - Math.sign(R) * Math.sqrt(Math.max(0, R * R - h * h));
+}
+
 // ---- Model: geometry, dispersion, ghost enumeration ------------------------
 function buildLensModel(datText, index) {
   const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText);
@@ -199,6 +223,9 @@ function buildLensModel(datText, index) {
   return {
     index, LENS, NUM_SURFACES, IRIS_IDX, FOCAL_LENGTH,
     PUPIL_RADIUS: LENS[0][3],
+    // sag of the front surface at its aperture: rays that hit it near the rim start up to PUPIL_SAG * tan(theta) outside
+    // the pupil disc on the plane z = 0 (the launch plane of every trace)
+    PUPIL_SAG: sphereSag(LENS[0][0], LENS[0][3]),
     Z_POS, Z_SENSOR: Z_POS[NUM_SURFACES],
     IOR, coatLambda0, ghosts, NUM_GHOSTS: ghosts.length, GHOST_STEPS,
     coatMode: 1, zones: null, coefs: null, maskBase: 0, fitMs: 0,
@@ -356,8 +383,18 @@ function solveLinearSystem(A, Y, n, m) {
 // box itself is interpolated, so a polynomial is never used outside its own fit domain.
 const CHEB_NODES = Array.from({ length: FIT_N }, (_, i) => Math.cos(Math.PI * (i + 0.5) / FIT_N));
 
-// Bounding box (on the entrance pupil) of all rays that reach the sensor region of interest.
-function scanPupilBox(M, seq, dx, dz, isValid) {
+// Launch region on the plane z = 0 of the rays that can enter the front surface: its aperture disc, stretched along u by the
+// sag of the surface times tan(theta) (a ray that hits the surface at height z started at u_hit - z tan(theta)).
+function pupilRegion(M, dx, dz) {
+  const R = M.PUPIL_RADIUS;
+  const shift = M.PUPIL_SAG * (dx / dz);
+  return [Math.min(-R, -R - shift), Math.max(R, R - shift), -R, R];
+}
+
+// Bounding box (on the launch plane) of all rays that reach the sensor region of interest.
+// win = [u0, u1, v0, v1] restricts the search to a window (seeded scan; null if nothing is found there).
+function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0) {
+  const [pu0, pu1, pv0, pv1] = pupilRegion(M, dx, dz);
   const R = M.PUPIL_RADIUS;
   let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity, n = 0;
 
@@ -368,7 +405,6 @@ function scanPupilBox(M, seq, dx, dz, isValid) {
     for (let a = 0; a < nx; a++) {
       for (let b = 0; b < ny; b++) {
         const u = xa + (a + 0.5) * sx, v = ya + (b + 0.5) * sy;
-        if (u * u + v * v > R * R) continue;
         if (!isValid(traceCPU(M, seq, 1, u, v, dx, 0, dz))) continue;
         n++;
         u0 = Math.min(u0, u); u1 = Math.max(u1, u);
@@ -377,24 +413,48 @@ function scanPupilBox(M, seq, dx, dz, isValid) {
     }
   };
 
-  let step = 2 * R / SCAN_N;
-  scan(-R, R, -R, R, step);
-  if (n < 3) {
-    step = 2 * R / SCAN_FINE_N;
-    scan(-R, R, -R, R, step);
+  let step;
+  if (win) {
+    const xa = Math.max(pu0, win[0]), xb = Math.min(pu1, win[1]), ya = Math.max(pv0, win[2]), yb = Math.min(pv1, win[3]);
+    if (xb <= xa || yb <= ya) return null;
+    step = Math.max(xb - xa, yb - ya) / SEED_N;
+    if (maxCell > 0) step = Math.min(step, maxCell);
+    scan(xa, xb, ya, yb, step);
+  } else {
+    step = 2 * R / SCAN_N;
+    scan(pu0, pu1, pv0, pv1, step);
+    if (n < 3) {
+      step = 2 * R / SCAN_FINE_N;
+      scan(pu0, pu1, pv0, pv1, step);
+    }
   }
   if (n < 3) return null;
 
   for (let it = 0; it < REFINE_ITERS; it++) {
-    const xa = Math.max(-R, u0 - 1.5 * step), xb = Math.min(R, u1 + 1.5 * step);
-    const ya = Math.max(-R, v0 - 1.5 * step), yb = Math.min(R, v1 + 1.5 * step);
+    const xa = Math.max(pu0, u0 - 1.5 * step), xb = Math.min(pu1, u1 + 1.5 * step);
+    const ya = Math.max(pv0, v0 - 1.5 * step), yb = Math.min(pv1, v1 + 1.5 * step);
     step = Math.max(xb - xa, yb - ya) / REFINE_N;
     scan(xa, xb, ya, yb, step);
   }
 
-  // Pad (the red and blue boxes differ slightly from the green one) and clamp to the pupil
+  // Pad (the red and blue boxes differ slightly from the green one) and clamp to the launch region
   const pad = 1.5 * step;
-  return [Math.max(-R, u0 - pad), Math.min(R, u1 + pad), Math.max(-R, v0 - pad), Math.min(R, v1 + pad)];
+  return [Math.max(pu0, u0 - pad), Math.min(pu1, u1 + pad), Math.max(pv0, v0 - pad), Math.min(pv1, v1 + pad)];
+}
+
+// Search window for the box of a zone from the box `prev` of a neighbouring zone `gap` zones away (and, when known, the
+// box `prev2` one zone beyond it, which gives the shift per zone). wide = unsure about the shift.
+function seedWindow(prev, prev2, gap, R, wide) {
+  const cu = (prev[0] + prev[1]) / 2, cv = (prev[2] + prev[3]) / 2;
+  const hu = (prev[1] - prev[0]) / 2, hv = (prev[3] - prev[2]) / 2;
+  let pu = cu, pv = cv, shift = 0;
+  if (prev2) {
+    const du = cu - (prev2[0] + prev2[1]) / 2, dv = cv - (prev2[2] + prev2[3]) / 2;
+    shift = Math.hypot(du, dv) * gap;
+    if (!wide) { pu += du * gap; pv += dv * gap; }
+  }
+  const m = wide || !prev2 ? 2 * shift + 0.15 * R : 0.7 * shift + 0.04 * R;
+  return [pu - 1.4 * hu - m, pu + 1.4 * hu + m, pv - 1.4 * hv - m, pv + 1.4 * hv + m];
 }
 
 // flux-weighted upper-tail flux density from the traced mask grid (see SCORE_ENERGY_TAIL)
@@ -476,24 +536,23 @@ function robustSunJacobian(M, seq, c, cands, theta) {
   });
 }
 
-function fitZone(M, g, m) {
+// Fit of one ghost in one zone, inside the pupil box tr.box found by findZoneBoxes.
+function fitZone(M, g, m, tr) {
   const seq = M.GHOST_STEPS[g];
   const irisMax = M.LENS[M.IRIS_IDX][3];
   const irisR2 = irisMax * irisMax;
   const roi = M.roi, roi2 = roi * roi;
-  const theta = m * D_THETA, dx = Math.sin(theta), dz = Math.cos(theta);
-  const zoneIdx = g * NUM_ZONES + m;
-
-  // 1. Bounding box of the rays that reach the sensor ROI through the open iris
-  const isValid = r => r && r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2 && r[0] * r[0] + r[1] * r[1] <= roi2;
-  const box = scanPupilBox(M, seq, dx, dz, isValid);
-  if (!box) return false;
-  const [u0, u1, v0, v1] = box;
+  const theta = m * M.D_THETA, dx = Math.sin(theta), dz = Math.cos(theta);
+  const zoneIdx = g * M.NUM_ZONES + m;
+  const fitRoi2 = roi2 * FIT_ROI_MARGIN ** 2;
+  const fitIris2 = irisR2 * FIT_IRIS_MARGIN ** 2;
+  const [u0, u1, v0, v1] = tr.box;
 
   // 2. Mask grid (failed rays count as "far outside") and brightness score
   const maskOffset = M.maskBase + zoneIdx * MASK_N * MASK_N;
   const nodes = new Array(MASK_N * MASK_N).fill(null);
   const visR2 = VIS_RADIUS_MM * VIS_RADIUS_MM;
+  let rMin = 1e9;
   for (let j = 0; j < MASK_N; j++) {
     for (let i = 0; i < MASK_N; i++) {
       const r = traceCPU(M, seq, 1, u0 + (u1 - u0) * i / (MASK_N - 1), v0 + (v1 - v0) * j / (MASK_N - 1), dx, 0, dz);
@@ -501,18 +560,19 @@ function fitZone(M, g, m) {
       if (r) {
         const s2 = r[0] * r[0] + r[1] * r[1];
         value = Math.min(Math.max(r[4], Math.sqrt(s2) / roi), MASK_RHO_CAP);
-        if (r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2 && s2 <= visR2 && r[5] > 0) {
-          nodes[j * MASK_N + i] = { x: r[0], y: r[1], tau: r[5] };
+        if (r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2) {
+          rMin = Math.min(rMin, Math.sqrt(s2));
+          if (s2 <= visR2 && r[5] > 0) nodes[j * MASK_N + i] = { x: r[0], y: r[1], tau: r[5] };
         }
       }
       M.coefs[maskOffset + j * MASK_N + i] = value;
     }
   }
-  const [score, flux] = brightnessScore(nodes, box);
+  const [score, flux] = brightnessScore(nodes, tr.box);
 
   // 3. Least-squares fits. Failed rays are skipped; escaped-but-near rays
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
-  let rMin = 1e9, greenSamples = 0;
+  let greenSamples = 0;
   for (let c = 0; c < 3; c++) {
     const jCands = [];   // valid samples inside the iris, where the blur Jacobian is sampled
     const A = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_TERMS));
@@ -526,8 +586,8 @@ function fitZone(M, g, m) {
         const py = (v0 + v1) * 0.5 + (v1 - v0) * 0.5 * qv;
         const r = traceCPU(M, seq, c, px, py, dx, 0, dz);
         if (!r || r[4] > FIT_RHO_MAX || r[5] <= 0) continue;
-        if (r[0] * r[0] + r[1] * r[1] > roi2 * FIT_ROI_MARGIN * FIT_ROI_MARGIN) continue;
-        if (r[2] * r[2] + r[3] * r[3] > irisR2 * FIT_IRIS_MARGIN * FIT_IRIS_MARGIN) continue;
+        if (r[0] * r[0] + r[1] * r[1] > fitRoi2) continue;
+        if (r[2] * r[2] + r[3] * r[3] > fitIris2) continue;
 
         const row = chebBasis2D(qu, qv);
         const vals = [r[0], r[1], r[2], r[3], Math.log(Math.max(r[5], 1e-12))];
@@ -537,8 +597,7 @@ function fitZone(M, g, m) {
         }
         count++;
         if (r[4] <= 1) {
-          const aR = Math.hypot(r[2], r[3]);
-          if (aR <= irisMax) jCands.push([px, py]);
+          if (Math.hypot(r[2], r[3]) <= irisMax) jCands.push([px, py]);
           tauMax = Math.max(tauMax, r[5]);
           rMin = Math.min(rMin, Math.hypot(r[0], r[1]));
         }
@@ -570,11 +629,183 @@ function fitZone(M, g, m) {
   return true;
 }
 
+// Pupil boxes of every ghost and zone. Returns tracks[g][m] = { box } (a zone with valid rays), { syn, src, dir } (a zone
+// to be synthesised from zone src, see makeSyntheticZone) or null, and the number of zones. Zones are searched in
+// ascending order (blind for a ghost not seen yet, otherwise around the neighbour's box), then descending to fill holes.
+async function findZoneBoxes(M, nZcap, auto, dTheta, onProgress) {
+  const NG = M.NUM_GHOSTS, R = M.PUPIL_RADIUS;
+  const irisMax = M.LENS[M.IRIS_IDX][3], irisR2 = irisMax * irisMax;
+  const roi2 = M.roi * M.roi;
+  const strict = r => r && r[4] <= 1 && r[2] * r[2] + r[3] * r[3] <= irisR2 && r[0] * r[0] + r[1] * r[1] <= roi2;
+  const tracks = Array.from({ length: NG }, () => new Array(nZcap).fill(null));
+
+  let lastYield = performance.now();
+  const yieldIfDue = async () => {
+    if (performance.now() - lastYield > 40) {
+      await new Promise(r => setTimeout(r));
+      lastYield = performance.now();
+    }
+  };
+  const scanAt = (g, m, win, cell) => {
+    const th = m * dTheta;
+    return scanPupilBox(M, M.GHOST_STEPS[g], Math.sin(th), Math.cos(th), strict, win, cell);
+  };
+  // Search zone m of ghost g around the box of zone m - dir * gap
+  const seeded = (g, m, dir, gap) => {
+    const n = m - dir * gap, n2 = n - dir;
+    const prev = tracks[g][n];
+    if (!prev || prev.syn) return null;
+    const p2t = n2 >= 0 && n2 < nZcap ? tracks[g][n2] : null;
+    const p2 = p2t && !p2t.syn ? p2t.box : null;
+    const cell = SEED_CELL_FRAC * Math.min(prev.box[1] - prev.box[0], prev.box[3] - prev.box[2]);
+    for (const wide of [false, true]) {
+      const box = scanAt(g, m, seedWindow(prev.box, p2, gap, R, wide), cell);
+      if (box) return box;
+    }
+    return null;
+  };
+
+  let nZ = nZcap;
+  const seen = new Uint8Array(NG);
+  let anyPrev = true;
+  for (let m = 0; m < nZcap; m++) {
+    let any = false;
+    for (let g = 0; g < NG; g++) {
+      let box = null;
+      if (m > 0) box = seeded(g, m, 1, 1) || (m > 1 ? seeded(g, m, 1, 2) : null);
+      if (!box && !seen[g]) box = scanAt(g, m, null, 0);
+      if (box) {
+        tracks[g][m] = { box };
+        seen[g] = 1;
+        any = true;
+      }
+      await yieldIfDue();
+    }
+    onProgress(m + 1, nZcap, 'zone');
+    // Automatic zones end after two zones without any ghost reaching the sensor (these only hold fade-outs)
+    if (auto && !any && !anyPrev && m >= 2) {
+      nZ = m + 1;
+      break;
+    }
+    anyPrev = any;
+  }
+  for (let m = nZ - 2; m >= 0; m--) {
+    for (let g = 0; g < NG; g++) {
+      if (tracks[g][m]) continue;
+      const box = seeded(g, m, -1, 1) || (m < nZ - 2 ? seeded(g, m, -1, 2) : null);
+      if (box) tracks[g][m] = { box };
+      await yieldIfDue();
+    }
+  }
+  // Every end and start of a ghost's range of zones gets a synthetic zone beyond it
+  for (let g = 0; g < NG; g++) {
+    for (let m = 0; m < nZ; m++) {
+      const cur = tracks[g][m];
+      if (!cur || cur.syn) continue;
+      for (const dir of [1, -1]) {
+        const n = m + dir;
+        if (n >= 0 && n < nZ && !tracks[g][n]) tracks[g][n] = { syn: true, src: m, dir };
+      }
+    }
+  }
+  return { tracks, nZ };
+}
+
+// Zone n of ghost g synthesised from its neighbour tr.src (see END_BISECT_STEPS): the fit is extrapolated from the two
+// zones on that side and the outline mask closes where the rays really leave the ghost. Returns false if the source
+// zone has no fit.
+function makeSyntheticZone(M, g, n, tr, tracks) {
+  const NZ = M.NUM_ZONES, src = tr.src, prv = src - tr.dir;
+  const iS = g * NZ + src, iN = g * NZ + n, iP = g * NZ + prv;
+  if (!M.zones[iS * 8 + 4]) return false;
+  const havePrev = prv >= 0 && prv < NZ && M.zones[iP * 8 + 4] > 0 && !tracks[prv].syn;
+  const zS = M.zones.subarray(iS * 8, iS * 8 + 8), zP = M.zones.subarray(iP * 8, iP * 8 + 8);
+
+  // pupil box: linear extrapolation unless the neighbour differs too much to trust
+  const box = [0, 1, 2, 3].map(k => zS[k]);
+  let extrapolate = false;
+  if (havePrev) {
+    const wS = zS[1] - zS[0], hS = zS[3] - zS[2], wP = zP[1] - zP[0], hP = zP[3] - zP[2];
+    extrapolate = wP > 0.5 * wS && wP < 2 * wS && hP > 0.5 * hS && hP < 2 * hS;
+    if (extrapolate) for (let k = 0; k < 4; k++) box[k] = 2 * zS[k] - zP[k];
+    if (box[1] - box[0] < 0.5 * (zS[1] - zS[0]) || box[3] - box[2] < 0.5 * (zS[3] - zS[2])) {
+      extrapolate = false;
+      for (let k = 0; k < 4; k++) box[k] = zS[k];
+    }
+  }
+  M.zones.set([...box, 1, zS[5], 0, 0], iN * 8);
+
+  // polynomial fits: terms extrapolated, log(tau) clamp copied
+  const per = 3 * FIT_DEGREES;
+  for (let b = 0; b < per; b++) {
+    const bS = (iS * per + b) * FIT_STRIDE, bN = (iN * per + b) * FIT_STRIDE, bP = (iP * per + b) * FIT_STRIDE;
+    for (let k = 0; k < FIT_STRIDE; k++) {
+      M.coefs[bN + k] = extrapolate && k < POLY_OUTPUTS * POLY_TERMS ? 2 * M.coefs[bS + k] - M.coefs[bP + k] : M.coefs[bS + k];
+    }
+  }
+  // sun blur Jacobians copied
+  const jS = M.sunJBase + iS * SUN_J_FLOATS, jN = M.sunJBase + iN * SUN_J_FLOATS;
+  for (let k = 0; k < SUN_J_FLOATS; k++) M.coefs[jN + k] = M.coefs[jS + k];
+  // Outline mask: every node that is inside the ghost at zone `src` is closed at the fraction of the step where its ray
+  // really leaves the ghost (bisection on the exact trace, the pupil box following the extrapolation above); the mask of
+  // the new zone is set so that the interpolated mask reaches 1 exactly there. Nodes outside stay outside.
+  const mS = M.maskBase + iS * MASK_N * MASK_N, mN = M.maskBase + iN * MASK_N * MASK_N;
+  const seq = M.GHOST_STEPS[g], roi = M.roi;
+  const th0 = src * M.D_THETA;
+  const rhoAt = (i, j, f) => {
+    const th = th0 + tr.dir * f * M.D_THETA, dx = Math.sin(th), dz = Math.cos(th);
+    const u = zS[0] + f * (box[0] - zS[0]), u1 = zS[1] + f * (box[1] - zS[1]);
+    const v = zS[2] + f * (box[2] - zS[2]), v1 = zS[3] + f * (box[3] - zS[3]);
+    const r = traceCPU(M, seq, 1, u + (u1 - u) * i / (MASK_N - 1), v + (v1 - v) * j / (MASK_N - 1), dx, 0, dz);
+    return r ? Math.max(r[4], Math.hypot(r[0], r[1]) / roi) : MASK_RHO_CAP;
+  };
+  for (let j = 0; j < MASK_N; j++) {
+    for (let i = 0; i < MASK_N; i++) {
+      const rho0 = M.coefs[mS + j * MASK_N + i];
+      let value;
+      if (rho0 >= 1) {
+        value = rho0 + 1;
+      } else {
+        let lo = 0, hi = 1;
+        if (rhoAt(i, j, 1) <= 1) lo = 1;
+        else for (let it = 0; it < END_BISECT_STEPS; it++) {
+          const mid = (lo + hi) / 2;
+          if (rhoAt(i, j, mid) <= 1) lo = mid; else hi = mid;
+        }
+        const fq = Math.max(lo, END_MIN_FRACTION);
+        value = Math.min(rho0 + SYN_MASK_MAX_RAISE, rho0 + (1 - rho0) / fq + 1e-3);
+      }
+      M.coefs[mN + j * MASK_N + i] = value;
+    }
+  }
+  return true;
+}
+
 // opts.roi: sensor radius (mm) that must be covered, normally the half diagonal of the displayed image
+// opts.zones: { auto, maxDeg, count } (automatic zone range, or a maximum angle and a number of zones)
 async function fitGhostPolynomials(M, onProgress, opts = {}) {
   const t0 = performance.now();
   M.roi = Math.max(MIN_ROI_MM, (opts.roi || 0) * ROI_PER_IMAGE_RADIUS);
-  const nGZ = M.NUM_GHOSTS * NUM_ZONES;
+  const zs = opts.zones || {};
+  const auto = zs.auto !== false;
+  let dTheta, nZcap;
+  if (auto) {
+    dTheta = AUTO_ZONE_STEP;
+    nZcap = Math.round(AUTO_ZONE_CAP / dTheta) + 1;
+  } else {
+    nZcap = Math.max(2, Math.min(MAX_ZONES, Math.round(zs.count || DEFAULT_NUM_ZONES)));
+    const maxDeg = Math.max(1, Math.min(MAX_ZONE_DEG, +zs.maxDeg || DEFAULT_MAX_ZONE_DEG));
+    dTheta = maxDeg * Math.PI / 180 / (nZcap - 1);
+  }
+  M.zoneAuto = auto;
+  M.D_THETA = dTheta;
+  M.NUM_ZONES = nZcap;    // provisional: the search below needs no zone-indexed storage
+
+  const { tracks, nZ } = await findZoneBoxes(M, nZcap, auto, dTheta, onProgress);
+  M.NUM_ZONES = nZ;
+  M.MAX_ZONE_ANGLE = dTheta * (nZ - 1);
+
+  const nGZ = M.NUM_GHOSTS * nZ;
   const fitFloats = nGZ * 3 * FIT_DEGREES * FIT_STRIDE;
   M.zones = new Float32Array(nGZ * 8);
   M.maskBase = fitFloats;
@@ -582,11 +813,19 @@ async function fitGhostPolynomials(M, onProgress, opts = {}) {
   M.coefs = new Float32Array(M.sunJBase + nGZ * SUN_J_FLOATS);
 
   for (let g = 0; g < M.NUM_GHOSTS; g++) {
-    onProgress(g + 1, M.NUM_GHOSTS);
+    onProgress(g + 1, M.NUM_GHOSTS, 'ghost');
     await new Promise(r => setTimeout(r));       // keep the UI responsive
-    for (let m = 0; m < NUM_ZONES; m++) fitZone(M, g, m);
+    for (let m = 0; m < nZ; m++) {
+      const tr = tracks[g][m];
+      if (tr && !tr.syn) fitZone(M, g, m, tr);
+    }
+    for (let m = 0; m < nZ; m++) {
+      const tr = tracks[g][m];
+      if (tr && tr.syn) makeSyntheticZone(M, g, m, tr, tracks[g]);
+    }
   }
   M.ranking = rankGhosts(M);
+  if (opts.keepTracks) M.zoneTracks = tracks;   // diagnostics
   M.fitMs = performance.now() - t0;
 }
 
@@ -597,8 +836,8 @@ function rankGhosts(M) {
   const ranking = [];
   for (let g = 0; g < M.NUM_GHOSTS; g++) {
     let best = 0;
-    for (let m = 0; m < NUM_ZONES; m++) {
-      const z = (g * NUM_ZONES + m) * 8;
+    for (let m = 0; m < M.NUM_ZONES; m++) {
+      const z = (g * M.NUM_ZONES + m) * 8;
       if (M.zones[z + 4]) best = Math.max(best, M.zones[z + 6]);
     }
     if (best > 0) ranking.push({ g, score: best });
@@ -615,15 +854,16 @@ function subsetGhosts(M, keepFraction) {
   const count = ranking.length ? Math.min(ranking.length, Math.max(1, Math.ceil(keepFraction * ranking.length - 1e-9))) : 0;
   const kept = ranking.slice(0, count);
 
-  const fitPerGhost = NUM_ZONES * 3 * FIT_DEGREES * FIT_STRIDE;
-  const maskPerGhost = NUM_ZONES * MASK_N * MASK_N;
-  const jPerGhost = NUM_ZONES * SUN_J_FLOATS;
-  const zones = new Float32Array(count * NUM_ZONES * 8);
+  const NZ = M.NUM_ZONES;
+  const fitPerGhost = NZ * 3 * FIT_DEGREES * FIT_STRIDE;
+  const maskPerGhost = NZ * MASK_N * MASK_N;
+  const jPerGhost = NZ * SUN_J_FLOATS;
+  const zones = new Float32Array(count * NZ * 8);
   const coefs = new Float32Array(count * (fitPerGhost + maskPerGhost + jPerGhost));
   const maskBase = count * fitPerGhost;
   const sunJBase = maskBase + count * maskPerGhost;
   kept.forEach(({ g }, k) => {
-    zones.set(M.zones.subarray(g * NUM_ZONES * 8, (g + 1) * NUM_ZONES * 8), k * NUM_ZONES * 8);
+    zones.set(M.zones.subarray(g * NZ * 8, (g + 1) * NZ * 8), k * NZ * 8);
     coefs.set(M.coefs.subarray(g * fitPerGhost, (g + 1) * fitPerGhost), k * fitPerGhost);
     coefs.set(M.coefs.subarray(M.maskBase + g * maskPerGhost, M.maskBase + (g + 1) * maskPerGhost), maskBase + k * maskPerGhost);
     coefs.set(M.coefs.subarray(M.sunJBase + g * jPerGhost, M.sunJBase + (g + 1) * jPerGhost), sunJBase + k * jPerGhost);
@@ -644,15 +884,16 @@ function subsetGhosts(M, keepFraction) {
 function activeGhosts(M, L, jitterRad, sensorRadiusMm, iso, minScore = 0) {
   const theta = Math.acos(Math.max(-1, Math.min(1, L[2])));
   const out = [];
-  if (theta - jitterRad >= (NUM_ZONES - 1) * D_THETA) return new Uint32Array(0);
+  const NZ = M.NUM_ZONES, D_THETA = M.D_THETA;
+  if (theta - jitterRad >= (NZ - 1) * D_THETA) return new Uint32Array(0);
 
-  const lo = Math.min(NUM_ZONES - 2, Math.max(0, Math.floor((theta - jitterRad) / D_THETA)));
-  const hi = Math.min(NUM_ZONES - 2, Math.floor((theta + jitterRad) / D_THETA));
+  const lo = Math.min(NZ - 2, Math.max(0, Math.floor((theta - jitterRad) / D_THETA)));
+  const hi = Math.min(NZ - 2, Math.floor((theta + jitterRad) / D_THETA));
   const first = iso >= 0 ? iso : 0, last = iso >= 0 ? iso : M.NUM_GHOSTS - 1;
 
   for (let g = first; g <= last && g < M.NUM_GHOSTS; g++) {
     for (let m = lo; m <= hi; m++) {
-      const z0 = (g * NUM_ZONES + m) * 8, z1 = z0 + 8;
+      const z0 = (g * NZ + m) * 8, z1 = z0 + 8;
       if (!M.zones[z0 + 4] || !M.zones[z1 + 4]) continue;
       const rMin = 0.9 * Math.min(M.zones[z0 + 5], M.zones[z1 + 5]) - 1;
       if (rMin > sensorRadiusMm) continue;
