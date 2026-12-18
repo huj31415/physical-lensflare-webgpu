@@ -23,13 +23,16 @@ function flareWg64(threads) {
   return [gx, Math.ceil(n / gx)];
 }
 
-// s: { grid, sunMode, sunScale, irisRadius, blades, exposure, visLevel, maxWidth, maxHeight }
+// s: { grid, sunMode, sunScale, irisRadius, blades, exposure, visLevel, maxWidth, maxHeight, resDiv, upsample }
 function flareRasterConfig(M, s) {
   const N = s.grid | 0, G = M.NUM_GHOSTS;
   const sunMode = s.sunScale > 0 ? s.sunMode | 0 : 0;
   const sun = sunMode > 0;
   const maxW = s.maxWidth || 3840, maxH = s.maxHeight || 2160;
-  const maxTiles = Math.ceil(maxW / GATHER_TILE) * Math.ceil(maxH / GATHER_TILE);
+  // the flare image has 1/div of the screen resolution (the lab's ghost buffer); the game upsamples it
+  const div = Math.max(1, s.resDiv | 0 || 1), upsample = s.upsample ?? 4;
+  const gW = Math.ceil(maxW / div), gH = Math.ceil(maxH / div);
+  const maxTiles = Math.ceil(gW / GATHER_TILE) * Math.ceil(gH / GATHER_TILE);
   const numTris = G * 3 * N * N * 2;
   const primCap = Math.min(numTris, 1 << 18);
   const tileListCap = 1 << 22;
@@ -53,9 +56,9 @@ function flareRasterConfig(M, s) {
     ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records, primitives per tile'],
     ['bin scan', 'FLARE_PASS_BINSCAN', [1, 1], 'prefix sum of the tile counts'],
     ['bin fill', 'FLARE_PASS_BINFILL', flareWg64(Math.min(numTris, primCap)), 'tile lists'],
-    ['gather', 'FLARE_PASS_GATHER', [Math.ceil(maxW / GATHER_TILE), Math.ceil(maxH / GATHER_TILE)], 'one workgroup per 16 x 16 tile writes the flare image'],
+    ['gather', 'FLARE_PASS_GATHER', [Math.ceil(gW / GATHER_TILE), Math.ceil(gH / GATHER_TILE)], `one workgroup per 16 x 16 tile writes the flare image${div > 1 ? ` (1/${div} resolution)` : ''}`],
   );
-  return { N, G, sunMode, sun, traced: !!s.traced, maxW, maxH, maxTiles, numTris, primCap, tileListCap, ctlList, ctlTC, ctlTO, buffers, passes, s };
+  return { N, G, sunMode, sun, traced: !!s.traced, maxW, maxH, div, upsample, maxTiles, numTris, primCap, tileListCap, ctlList, ctlTC, ctlTO, buffers, passes, s };
 }
 
 function flareRasterGlsl(M, cfg) {
@@ -69,8 +72,9 @@ function flareRasterGlsl(M, cfg) {
 // Every frame, in order (a memory barrier between passes):
 //   cull -> vertices -> [pyramid: sun blur only] -> primitives (with tile
 //   counts) -> bin scan -> bin fill -> gather
-// gather writes every pixel of FLARE_IMAGE (rgba16f, screen size): the flare in linear
-// units, already multiplied by FLARE_INTENSITY and the horizon fade. The lab displays
+// gather writes every pixel of FLARE_IMAGE (rgba16f, screen size / FLARE_RES_DIV, rounded up): the
+// flare in linear units per screen pixel, already multiplied by FLARE_INTENSITY and the horizon
+// fade. Read it with flareUpsample() (flare_upsample.glsl) when FLARE_RES_DIV > 1. The lab displays
 // 1 - exp(-(scene + flare)); add it to your HDR colour before tonemapping.
 //
 // Model: ${M.NUM_GHOSTS} ghosts, grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
@@ -81,6 +85,7 @@ function flareRasterGlsl(M, cfg) {
 // ---- Fixed by the export (dispatch sizes and buffer sizes depend on them: export again to change)
 #define FLARE_GRID ${cfg.N}u              // grid cells per side
 #define FLARE_SUN_MODE ${cfg.sunMode}           // 0 = point sun, 1 = blur from offset evaluations, 2 = fitted blur
+#define FLARE_RES_DIV ${cfg.div}             // flare image resolution: screen size / this (1 = full)
 #define FLARE_MAX_WIDTH ${cfg.maxW}u        // largest supported screen; above it the flare is skipped
 #define FLARE_MAX_HEIGHT ${cfg.maxH}u
 #define FLARE_MAX_TILES ${cfg.maxTiles}u
@@ -142,21 +147,23 @@ const bool SUN = FLARE_SUN_MODE > 0;
 // ---- Per-frame parameters, derived from the game's uniforms
 vec3 fL;          // light direction, lens space
 float fSunR;      // sun angular radius (rad)
-float fW, fH;     // image size (pixels)
-float fK;         // sensor mm -> pixels, from the game's field of view
+float fW, fH;     // flare image size (pixels)
+float fK;         // sensor mm -> flare image pixels, from the game's field of view
 float fFade;      // horizon fade
-float fEnergy;    // energy multiplier
+float fEnergy;    // energy multiplier (includes the flare pixel -> screen pixel scale)
 
 void flareSetup() {
   vec3 sv = normalize(sunPosition);
   fL = -sv;   // lens space: x, y mirrored, z towards the sensor
   fSunR = FLARE_SUN_ANGULAR_RADIUS * FLARE_SUN_SCALE;
-  fW = viewWidth;
-  fH = viewHeight;
+  // the flare image has FLARE_RES_DIV x FLARE_RES_DIV screen pixels per pixel
+  fW = ceil(viewWidth / float(FLARE_RES_DIV));
+  fH = ceil(viewHeight / float(FLARE_RES_DIV));
   // same angular scale as the game's projection, so the ghosts line up with the sun
-  fK = gbufferProjection[0][0] * viewWidth * 0.5 / FLARE_FOCAL_LENGTH;
+  fK = gbufferProjection[0][0] * viewWidth * 0.5 / FLARE_FOCAL_LENGTH / float(FLARE_RES_DIV);
   fFade = smoothstep(-0.03, 0.03, dot(sv, normalize(upPosition)));
-  fEnergy = fFade * FLARE_INTENSITY;
+  // flux per flare pixel -> per screen pixel
+  fEnergy = fFade * FLARE_INTENSITY / float(FLARE_RES_DIV * FLARE_RES_DIV);
 }
 
 uvec2 numTiles() {
@@ -855,7 +862,7 @@ void main() {
     int lo = clamp(int(floor((theta - fSunR) / FLARE_D_THETA)), 0, FLARE_NUM_ZONES - 2);
     int hi = min(FLARE_NUM_ZONES - 2, int(floor((theta + fSunR) / FLARE_D_THETA)));
     float sensorR = 0.5 * length(vec2(fW, fH)) / fK;
-    float minScore = FLARE_VIS_LEVEL > 0.0 ? -log(1.0 - FLARE_VIS_LEVEL) / FLARE_INTENSITY * fK * fK / max(fFade, 1.0e-6) : 0.0;
+    float minScore = FLARE_VIS_LEVEL > 0.0 ? -log(1.0 - FLARE_VIS_LEVEL) / FLARE_INTENSITY * fK * fK * float(FLARE_RES_DIV * FLARE_RES_DIV) / max(fFade, 1.0e-6) : 0.0;
     int zt = FLARE_OFS_ZONES >> 2;
     for (int g = 0; g < FLARE_NUM_GHOSTS; g++) {
       for (int m = lo; m <= hi; m++) {
@@ -927,7 +934,8 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
   vec2 aperturePos = vec2(0.0);
   int stepCount = flareStep(int(ghostIdx), 0);
   bool thinFilm = FLARE_COAT_MODE > 0;
-  float lambdaNm = 650.0 - 100.0 * float(channel);
+  // Wavelengths (channel 0 = R 620nm, 1 = G 530nm, 2 = B 470nm) 620 530 470
+  float lambdaNm = (channel == 0u) ? 620.0 : ((channel == 1u) ? 530.0 : 470.0);
 
   for (int i = 1; i <= stepCount; i++) {
     uint stepBits = uint(flareStep(int(ghostIdx), i));   // ('packed' is reserved in GLSL)
@@ -1308,7 +1316,7 @@ shared vec4 sLat[25];
 shared uint sCoarseN;
 shared uint sCoarseIdx[64];
 const float LATTICE_MIN_RIM = 8.0;
-const float LATTICE_MIN_BLUR = 2.0;
+const float LATTICE_MIN_BLUR = 4.0;   // not below the lattice spacing (TILE / 4): a blur of 2-3 pixels sampled every 4 looks blocky
 const uint BAND_THREADS = 32u;
 const uint NUM_BANDS = TILE * TILE / BAND_THREADS;
 shared uint sBandN[NUM_BANDS];
@@ -1860,6 +1868,84 @@ void main() {
 }
 
 // One stub per pass, named as compute shaders of one Iris program (prepare.csh, prepare_a.csh, ...)
+// Reconstruction of the flare image for the pass that adds it to the colour (the lab's upsampling filters)
+function flareUpsampleGlsl(cfg) {
+  return `// ===========================================================================
+// Lens flare: reading the flare image. The flare is rendered at 1/FLARE_RES_DIV of the screen
+// resolution (ghosts are smooth); flareUpsample() reconstructs it at a screen pixel.
+//   uniform sampler2D flareTex;
+//   color.rgb += flareUpsample(flareTex, gl_FragCoord.xy, vec2(viewWidth, viewHeight));
+// ===========================================================================
+#ifndef FLARE_UPSAMPLE_GLSL
+#define FLARE_UPSAMPLE_GLSL
+
+#ifndef FLARE_RES_DIV
+#define FLARE_RES_DIV ${cfg.div}       // must match the export (flare_raster.glsl)
+#endif
+// 0 nearest, 1 bilinear, 2 Catmull-Rom, 3 Catmull-Rom without overshoot, 4 cubic B-spline.
+// Bilinear is enough for a noise-free flare; the B-spline is the smoothest and hides the noise of
+// a sampled flare; Catmull-Rom is the sharpest.
+#define FLARE_UPSAMPLE ${cfg.upsample}
+
+vec4 flareCubicWeights(float f, bool bspline) {
+  float f2 = f * f;
+  float f3 = f2 * f;
+  if (bspline) {
+    return vec4((1.0 - f) * (1.0 - f) * (1.0 - f), 3.0 * f3 - 6.0 * f2 + 4.0, -3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0, f3) / 6.0;
+  }
+  return vec4(-0.5 * f3 + f2 - 0.5 * f, 1.5 * f3 - 2.5 * f2 + 1.0, -1.5 * f3 + 2.0 * f2 + 0.5 * f, 0.5 * f3 - 0.5 * f2);
+}
+
+vec3 flareImgTexel(sampler2D tex, ivec2 p, ivec2 size) {
+  return texelFetch(tex, clamp(p, ivec2(0), size - 1), 0).rgb;
+}
+
+// fragCoord: gl_FragCoord.xy (pixel centres at +0.5, y up); viewSize: the screen size in pixels
+vec3 flareUpsample(sampler2D tex, vec2 fragCoord, vec2 viewSize) {
+#if FLARE_RES_DIV <= 1
+  return texelFetch(tex, ivec2(fragCoord), 0).rgb;
+#else
+  ivec2 size = textureSize(tex, 0);
+  // texel centres are at integer coordinates of t; the image centres coincide
+  vec2 t = vec2(size) * 0.5 + (fragCoord - viewSize * 0.5) / float(FLARE_RES_DIV) - 0.5;
+  ivec2 i = ivec2(floor(t));
+  vec2 f = t - vec2(i);
+#if FLARE_UPSAMPLE == 0
+  return flareImgTexel(tex, ivec2(floor(t + 0.5)), size);
+#elif FLARE_UPSAMPLE == 1
+  return mix(mix(flareImgTexel(tex, i, size), flareImgTexel(tex, i + ivec2(1, 0), size), f.x),
+             mix(flareImgTexel(tex, i + ivec2(0, 1), size), flareImgTexel(tex, i + ivec2(1, 1), size), f.x), f.y);
+#else
+  bool bspline = FLARE_UPSAMPLE == 4;
+  vec4 wx = flareCubicWeights(f.x, bspline);
+  vec4 wy = flareCubicWeights(f.y, bspline);
+  vec3 sum = vec3(0.0);
+  vec3 lo = vec3(1.0e30);
+  vec3 hi = vec3(-1.0e30);
+  for (int j = 0; j < 4; j++) {
+    vec3 row = vec3(0.0);
+    for (int k = 0; k < 4; k++) {
+      vec3 v = flareImgTexel(tex, i + ivec2(k - 1, j - 1), size);
+      row += wx[k] * v;
+      if ((j == 1 || j == 2) && (k == 1 || k == 2)) {
+        lo = min(lo, v);
+        hi = max(hi, v);
+      }
+    }
+    sum += wy[j] * row;
+  }
+#if FLARE_UPSAMPLE == 3
+  sum = clamp(sum, lo, hi);   // no overshoot (ringing) of the negative lobes
+#endif
+  return max(sum, vec3(0.0));
+#endif
+#endif
+}
+
+#endif
+`;
+}
+
 function flareStubs(cfg, program = 'prepare') {
   return cfg.passes.map(([label, def, [gx, gy], desc], i) => {
     const file = i === 0 ? `${program}.csh` : `${program}_${String.fromCharCode(96 + i)}.csh`;
@@ -1879,8 +1965,8 @@ function flareProperties(cfg, texPath, tex) {
 # Model data (raw texture, NEAREST, read with texelFetch)
 customTexture.flareData = ${texPath} TEXTURE_2D ${fmt} ${tex.width} ${tex.height} RGBA ${type}
 
-# Flare image written by the gather pass; read it as the sampler flareTex
-image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true 1.0 1.0
+# Flare image written by the gather pass, ${cfg.div > 1 ? `1/${cfg.div} of the screen size (read it with flareUpsample)` : 'screen size'}; read it as the sampler flareTex
+image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true ${1 / cfg.div} ${1 / cfg.div}
 
 # Storage buffers (bytes); the binding indices are the FLARE_SSBO_* defines in lib/flare/flare_raster.glsl
 ${cfg.buffers.map(([def, desc, bytes], i) => `# ${def}: ${desc}\nbufferObject.${i} = ${bytes}`).join('\n')}
@@ -1898,6 +1984,7 @@ ${[
   ['lib/flare/flare_data.glsl', 'texture layout and accessors (flareLookup, flarePoly, ...)'],
   ['lib/flare/flare_data.json', 'the same layout as JSON'],
   ['lib/flare/flare_raster.glsl', 'the rasterizer: every pass, selected by FLARE_PASS_*'],
+  ['lib/flare/flare_upsample.glsl', 'flareUpsample(): reads the flare image at screen resolution'],
   ...flareStubs(cfg).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
   ['flare_shaders.properties', 'lines to merge into shaders.properties'],
 ].map(([f, d]) => '  ' + f.padEnd(34) + d).join('\n')}
@@ -1914,9 +2001,13 @@ Requirements
 Using the result
   The gather pass writes the flare for the whole screen into flareImg (read it as flareTex
   in any later pass), y up like the game's buffers, in linear units already scaled by
-  FLARE_INTENSITY and the horizon fade. Add it to the HDR colour before tonemapping, e.g.
+  FLARE_INTENSITY and the horizon fade. ${cfg.div > 1 ? `The image has 1/${cfg.div} of the screen resolution
+  (FLARE_RES_DIV; the flare is smooth, and the gather costs about ${cfg.div * cfg.div}x less); flareUpsample() reconstructs it
+  (FLARE_UPSAMPLE in flare_upsample.glsl: bilinear, Catmull-Rom or B-spline). ` : ''}Add it to the HDR colour
+  before tonemapping, e.g.
+    #include "/lib/flare/flare_upsample.glsl"
     uniform sampler2D flareTex;
-    color.rgb += texelFetch(flareTex, ivec2(gl_FragCoord.xy), 0).rgb;
+    color.rgb += flareUpsample(flareTex, gl_FragCoord.xy, vec2(viewWidth, viewHeight));
   The lab displays 1 - exp(-(scene + flare)); scale FLARE_INTENSITY to your tonemapper.
 
   Light direction and scale come from sunPosition, upPosition, gbufferProjection and the view
@@ -1930,8 +2021,9 @@ Settings (lib/flare/flare_raster.glsl)
   f32 data texture). Both feed the same rasterizer.
   Free to change: FLARE_TRACED, FLARE_SUN_SCALE, FLARE_IRIS_RADIUS (<= ${+M.LENS[M.IRIS_IDX][3].toFixed(3)} mm), FLARE_BLADES,
   FLARE_INTENSITY, FLARE_VIS_LEVEL, FLARE_SSBO_* (with the bufferObject indices), FLARE_IMAGE.
-  Grid size, sun blur mode, screen limit and buffer sizes are fixed by the export (they set
-  the dispatch sizes in the .csh files): export again from the lab to change them.
+  Flare image resolution (FLARE_RES_DIV), grid size, sun blur mode, screen limit and buffer sizes are
+  fixed by the export (they set the dispatch sizes in the .csh files and the size of flareImg):
+  export again from the lab to change them. FLARE_UPSAMPLE is free to change.
 `;
 }
 
@@ -2010,6 +2102,7 @@ function buildFlarePack(M, degree, precision, name, settings) {
     ['lib/flare/flare_data.glsl', ex.glsl],
     ['lib/flare/flare_data.json', ex.json],
     ['lib/flare/flare_raster.glsl', flareRasterGlsl(M, cfg)],
+    ['lib/flare/flare_upsample.glsl', flareUpsampleGlsl(cfg)],
     ...flareStubs(cfg),
     ['flare_shaders.properties', flareProperties(cfg, texPath, { precision, width: ex.width, height: ex.height })],
     ['README.txt', flareReadme(M, cfg, name, texPath)],

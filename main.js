@@ -16,6 +16,8 @@ const GRID_MAX = 64;               // largest Hullin grid (cells per side)
 const TILE_LIST_CAP = 1 << 23;     // gather rasterizer: max (primitive, tile) pairs per pass
 const PRIM_CAP = 1 << 19;          // gather rasterizer: max primitives (triangles / splats) per pass
 const PRIM_BYTES = 12 * 16;        // one primitive record (TRI_VEC4 vec4f)
+const MIN_GHOST_SAMPLES = 256;     // smallest and largest per-channel sample count of a budgeted ghost
+const MAX_GHOST_SAMPLES = 1 << 20;
 
 // ---------------------------------------------------------------------------
 // UI
@@ -23,7 +25,8 @@ const PRIM_BYTES = 12 * 16;        // one primitive record (TRI_VEC4 vec4f)
 // [id, label, min, max, step, default]  (iris / iso ranges are set per lens)
 const SLIDERS = [
   ['deg', 'Polynomial degree (polynomial methods)', 1, 5, 1, 3],
-  ['spp', 'log2 samples per ghost and channel', 10, 20, 1, 15],
+  ['spp', 'log2 samples per ghost and channel (fixed budget)', 10, 20, 1, 15],
+  ['spx', 'log2 samples per ghost pixel (sized budget)', -2, 8, 0.5, 5],
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
   ['sun', 'Sun size ×', 0, 8, 0.1, 1],
   ['expo', 'Exposure (log10)', 3, 8, 0.1, 5],
@@ -43,7 +46,7 @@ $('sl').innerHTML = SLIDERS.map(([id, label, min, max, step, val]) =>
 
 function updateLabel(id) {
   const v = getVal(id);
-  $('v_' + id).textContent = id === 'spp' ? ((2 ** v) >> 10) + 'k' : String(+v.toFixed(2));
+  $('v_' + id).textContent = id === 'spp' ? ((2 ** v) >> 10) + 'k' : id === 'spx' ? (2 ** v).toPrecision(2) : String(+v.toFixed(2));
 }
 for (const [id] of SLIDERS) {
   $(id).oninput = () => updateLabel(id);
@@ -117,6 +120,7 @@ let primBuffer;
 let nodeBuffer, levelUniform;
 let paramBuffers = [], renderUniform;
 let width = 0, height = 0, pixelScale = 1;
+let gScale = 1, gw = 0, gh = 0;     // ghost buffer: gScale image pixels per ghost pixel, gw x gh ghost pixels
 let accBuffers = [], histBuffers = [], dummyTarget, dummyView;
 let tileCountBuffer, tileOffsetBuffer, tileListBuffer, numTiles = 0;
 let lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer;
@@ -187,14 +191,7 @@ function resize() {
   canvas.height = height;
   pixelScale = width / SENSOR_WIDTH;
 
-  [...accBuffers, ...histBuffers].forEach(b => b.destroy());
-  accBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC }));
-  histBuffers = [0, 1].map(() => device.createBuffer({ size: width * height * 16, usage: GPUBufferUsage.STORAGE }));
-
-  if (dummyTarget) dummyTarget.destroy();
-  dummyTarget = device.createTexture({ size: [width, height], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-  dummyView = dummyTarget.createView();
-
+  allocGhostBuffers();
   // Gather rasterizer tiles: counts + fill cursors, and the prefix-summed offsets
   [tileCountBuffer, tileOffsetBuffer].forEach(b => b && b.destroy());
   numTiles = Math.ceil(width / GATHER_TILE) * Math.ceil(height / GATHER_TILE);
@@ -205,6 +202,25 @@ function resize() {
   rebuildBindGroups();
   if (needsRefit()) loadLens(lensIndex);   // a taller window than the one the fit was made for
 }
+
+// The flare is accumulated in a buffer of 1/gScale of the image resolution; the display reconstructs it
+function allocGhostBuffers() {
+  gScale = getVal('gres');
+  gw = Math.ceil(width / gScale);
+  gh = Math.ceil(height / gScale);
+  [...accBuffers, ...histBuffers].forEach(b => b.destroy());
+  accBuffers = [0, 1].map(() => device.createBuffer({ size: gw * gh * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC }));
+  histBuffers = [0, 1].map(() => device.createBuffer({ size: gw * gh * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }));
+  if (dummyTarget) dummyTarget.destroy();
+  dummyTarget = device.createTexture({ size: [gw, gh], format: 'r8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  dummyView = dummyTarget.createView();
+}
+$('gres').onchange = () => {
+  if (!device || !width) return;
+  allocGhostBuffers();
+  accFrames = 0;
+  rebuildBindGroups();
+};
 
 // The polynomial fit only covers a region of interest on the sensor (see optics.js)
 const needsRefit = () => !isBusy && fullModel && fullModel.roi < fitRadiusMm() * ROI_PER_IMAGE_RADIUS - 0.5;
@@ -235,7 +251,7 @@ function uploadModel(model) {
   stepBuffer = createBufferWithData(stepData, STORAGE);
   zoneBuffer = createBufferWithData(model.zones, STORAGE);
   coefBuffer = createBufferWithData(model.coefs, STORAGE);
-  ghostListBuffer = device.createBuffer({ size: Math.max(16, model.NUM_GHOSTS * 4), usage: STORAGE | GPUBufferUsage.COPY_DST });
+  ghostListBuffer = device.createBuffer({ size: Math.max(16, model.NUM_GHOSTS * 8), usage: STORAGE | GPUBufferUsage.COPY_DST });   // indices, then sample block ends (method 1)
   vertCapGrid = 0;
   ensureVertBuffer(model);
 }
@@ -356,20 +372,51 @@ function prepareFrame() {
   const minScore = level > 0 ? (-Math.log1p(-level) / 10 ** getVal('expo')) * pixelScale * pixelScale / Math.max(fade, 1e-6) : 0;
 
   const list = activeGhosts(M, cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'), sensorRadiusMm(), getVal('iso'), minScore);
-  if (list.length) device.queue.writeBuffer(ghostListBuffer, 0, list);
-  return { count: list.length, key: list.join(), fade, seed: 0, accFrames: 0 };
+  // Sample budget of the splatter: every ghost gets N samples per channel (a multiple of 64), either a fixed
+  // number or one that minimises the error of the tone-mapped image. Samples are uniform over the pupil, so a
+  // pixel of value v (flux per pixel x exposure) gets samples in proportion to v and its tone error is
+  // exp(-v) * sqrt(v * F / N) for a ghost of flux F. The optimum over all ghosts is N ~ A * (v e^-v)^(2/3)
+  // (A the pixels the ghost covers, v its mean pixel value): large dim ghosts and saturated ones need few.
+  const table = new Uint32Array(list.length * 2);
+  table.set(list);
+  const budget = $('adapt').checked, cap = budget ? MAX_GHOST_SAMPLES : 2 ** getVal('spp'), perPx = 2 ** getVal('spx');
+  const sunRad = SUN_ANGULAR_RADIUS * getVal('sun'), deg = getVal('deg'), expo = 10 ** getVal('expo');
+  const irisFrac = Math.min(1, getVal('iris') / M.LENS[M.IRIS_IDX][3]) ** 2;
+  const px2 = gScale * gScale;
+  let workgroups = 0;
+  for (let i = 0; i < list.length; i++) {
+    let n = cap;
+    if (budget) {
+      const [area, flux] = ghostFootprint(M, list[i], cam.lightDir, sunRad, deg, pixelScale);
+      const px = Math.max(area, 1);
+      const v = flux * irisFrac * fade * expo / px;
+      const need = perPx * (px / px2) * Math.max(0.01, v * Math.exp(-v)) ** (2 / 3);
+      n = Math.min(cap, Math.max(MIN_GHOST_SAMPLES, Math.ceil(need / 64) * 64));
+    }
+    workgroups += 3 * n / 64;
+    table[list.length + i] = workgroups;
+  }
+  if (list.length) device.queue.writeBuffer(ghostListBuffer, 0, table);
+  return { count: list.length, key: list.join(), fade, seed: 0, accFrames: 0, workgroups };
 }
 
+// The flare is accumulated in 32-bit fixed point (no float atomics). The scale is chosen so that the
+// largest value is the one the display saturates at (v x exposure = FIXED_POINT_WHITE), which gives the
+// finest steps that still show: a dim ghost at a high exposure would get only a few levels (and single
+// samples would round to zero) with a scale fixed for the brightest ghosts.
+const FIXED_POINT_WHITE = 12;
+// (a ghost pixel holds the flux of gScale^2 image pixels until the resolve pass)
+const fixedPointScale = () => Math.max(1e8, 4.0e9 / FIXED_POINT_WHITE * 10 ** getVal('expo') / (gScale * gScale));
 function packParams(method, jitterIdx, passes, frame, sunMode) {
   return new Float32Array([
     ...cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'),
     method === 1 || method === 3 ? 1 : 0, isGrid(method) ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
-    getVal('iris'), getVal('blades'), width, height,
-    pixelScale, frame.seed, frame.count, getVal('deg'),
+    getVal('iris'), getVal('blades'), gw, gh,
+    pixelScale / gScale, frame.seed, frame.count, getVal('deg'),
     M.D_THETA, M.NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
-    frame.accFrames, M.maskBase, sunMode, 0,
-    TILE_LIST_CAP, M.sunJBase, PRIM_CAP, 0,
+    frame.accFrames, M.maskBase, sunMode, fixedPointScale(),
+    TILE_LIST_CAP, M.sunJBase, PRIM_CAP, gScale,
   ]);
 }
 
@@ -473,20 +520,20 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
           dispatch(primBuildPipeline, numTris, k, binBindGroups);
           dispatchGroups(binScanPipeline, 1, 1, k, binBindGroups);
           dispatch(binFillPipeline, numTris, k, binBindGroups);
-          dispatchGroups(gatherPipeline, Math.ceil(width / GATHER_TILE), Math.ceil(height / GATHER_TILE), k, binBindGroups);
+          dispatchGroups(gatherPipeline, Math.ceil(gw / GATHER_TILE), Math.ceil(gh / GATHER_TILE), k, binBindGroups);
         }
       }
     } else {
-      dispatch(csPipeline, (2 ** getVal('spp')) * n * 3, 0);
+      dispatch(csPipeline, frame.workgroups * 64, 0);
     }
   }
-  dispatch(resolvePipeline, width * height, 0);   // fold into the (optionally accumulated) history
+  dispatch(resolvePipeline, gw * gh, 0);   // fold into the (optionally accumulated) history
 }
 
 // Everything that changes the flare image (display-only settings are excluded).
 function stateSignature(ghostKey) {
-  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
-  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), lensIndex, $('coat').value, ghostKey]);
+  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'spx', 'gres', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
+  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), $('adapt').checked, lensIndex, $('coat').value, ghostKey]);
 }
 
 function renderFrame() {
@@ -521,6 +568,7 @@ function renderFrame() {
   u[15] = Math.cos(cam.sunRad);
   u.set([width, height, pixelScale, M.FOCAL_LENGTH, 10 ** getVal('expo'), viewMode, $('dn').checked ? DENOISE_RADIUS : 0, 0], 16);
   u.set(camPos, 24);
+  u.set([gw, gh, gScale, getVal('upf')], 28);
   device.queue.writeBuffer(renderUniform, 0, u);
 
   const renderPass = encoder.beginRenderPass({
@@ -544,6 +592,8 @@ function renderFrame() {
       `Coating: ${M.coatMode === 2 ? M.coatName + ' (transfer matrix)' : M.coatMode === 1 ? 'single layer' : 'flat factor'}\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
+      `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / 3 / Math.max(frame.count, 1) / 1024).toFixed(0)}k samples per ghost and channel on average
+` +
       `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
       (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
     lastFpsTime = now;
@@ -638,6 +688,7 @@ $('lensFile').onchange = async e => {
 const exportSettings = () => ({
   grid: getVal('grid'), sunMode: getVal('sunmode'), sunScale: getVal('sun'),
   irisRadius: getVal('iris'), blades: getVal('blades'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
+  resDiv: getVal('gres'), upsample: getVal('upf'),
   // traced grid vertices (method 2) need lens data at full precision
   traced: getVal('method') === 2 && $('exportPrec').value === 'f32',
 });
@@ -645,7 +696,7 @@ $('exportFit').onclick = () => {
   if (!M) return;
   const name = lensLabel(pbrtDatStrings[lensIndex], lensIndex);
   const { ex, cfg } = exportFlareFiles(M, getVal('deg'), $('exportPrec').value, name, exportSettings());
-  $('info').dataset.b = `\nExported ${M.NUM_GHOSTS} ghosts, degree ${getVal('deg')}, grid ${cfg.N}: ${ex.width} x ${ex.height} RGBA ${$('exportPrec').value} texture, ${cfg.passes.length} compute passes`;
+  $('info').dataset.b = `\nExported ${M.NUM_GHOSTS} ghosts, degree ${getVal('deg')}, grid ${cfg.N}: ${ex.width} x ${ex.height} RGBA ${$('exportPrec').value} texture, ${cfg.passes.length} compute passes, flare image 1/${cfg.div} resolution`;
 };
 
 // ---------------------------------------------------------------------------

@@ -1113,6 +1113,72 @@ function subsetGhosts(M, keepFraction) {
   });
 }
 
+// ---- Footprint of a ghost on the sensor (sample budget of the splatter) ------------
+const FOOT_GRID = 13;
+
+// Linear size (mm) of the image of one zone's ghost (green channel, polynomial degree deg: sqrt of the area
+// swept by the pupil map, folds counted with their multiplicity) and of the sun's image per radian of sun
+// radius. Evaluated lazily per zone and cached on the model. Returns [sizeMm, sunMmPerRad].
+function zoneFootprint(M, zone, deg) {
+  let cache = M._foot;
+  if (!cache || cache.deg !== deg) cache = M._foot = { deg, size: new Float32Array(M.zones.length / 8).fill(-1), sun: new Float32Array(M.zones.length / 8) };
+  if (cache.size[zone] >= 0) return [cache.size[zone], cache.sun[zone]];
+
+  const N = FOOT_GRID, dq = 2 / (N - 1), c = M.coefs;
+  const base = ((zone * 3 + 1) * FIT_DEGREES + (deg - 1)) * FIT_STRIDE;
+  let sum = 0;
+  if (M.zones[zone * 8 + 4]) {
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const qx = -1 + i * dq, qy = -1 + j * dq;
+        if (maskAtCPU(M, zone, qx, qy) > 1) continue;
+        // Chebyshev T_i(q) and T_i'(q)
+        const T = [1, qx], U = [0, 1], V = [1, qy], W = [0, 1];
+        for (let k = 2; k <= deg; k++) {
+          T.push(2 * qx * T[k - 1] - T[k - 2]); U.push(2 * T[k - 1] + 2 * qx * U[k - 1] - U[k - 2]);
+          V.push(2 * qy * V[k - 1] - V[k - 2]); W.push(2 * V[k - 1] + 2 * qy * W[k - 1] - W[k - 2]);
+        }
+        let xx = 0, xy = 0, yx = 0, yy = 0, n = 0;
+        for (let D = 0; D <= deg; D++) {
+          for (let b = 0; b <= D; b++, n++) {
+            const a = D - b, c0 = c[base + n], c1 = c[base + POLY_TERMS + n];
+            xx += c0 * U[a] * V[b]; xy += c0 * T[a] * W[b]; yx += c1 * U[a] * V[b]; yy += c1 * T[a] * W[b];
+          }
+        }
+        sum += Math.abs(xx * yy - xy * yx);
+      }
+    }
+  }
+  const j = M.sunJBase + zone * SUN_J_FLOATS + 4;   // green blur Jacobian, mm per unit sun offset
+  cache.size[zone] = Math.sqrt(sum * dq * dq);
+  cache.sun[zone] = Math.sqrt(Math.abs(c[j] * c[j + 3] - c[j + 1] * c[j + 2]));
+  return [cache.size[zone], cache.sun[zone]];
+}
+
+// Bilinear outline mask of a zone at q (same lookup as evalMask in shaders.js)
+function maskAtCPU(M, zone, qx, qy) {
+  const u = Math.min(Math.max(qx * 0.5 + 0.5, 0), 1) * (MASK_N - 1), v = Math.min(Math.max(qy * 0.5 + 0.5, 0), 1) * (MASK_N - 1);
+  const i0 = Math.min(Math.floor(u), MASK_N - 2), j0 = Math.min(Math.floor(v), MASK_N - 2);
+  const fx = u - i0, fy = v - j0;
+  const b = M.maskBase + zone * MASK_N * MASK_N + j0 * MASK_N + i0, c = M.coefs;
+  return (c[b] * (1 - fx) + c[b + 1] * fx) * (1 - fy) + (c[b + MASK_N] * (1 - fx) + c[b + MASK_N + 1] * fx) * fy;
+}
+
+// Expected number of pixels (pitch pxPerMm) a ghost covers for the light direction L, and its flux (the sum of
+// its image, fully open iris): the image of its pupil plus the blur of the sun disk (radius sunRad rad) around
+// it, interpolated between the two zones of L. Returns [pixels, flux].
+function ghostFootprint(M, g, L, sunRad, deg, pxPerMm) {
+  const NZ = M.NUM_ZONES;
+  const theta = Math.acos(Math.max(-1, Math.min(1, L[2])));
+  const zone = Math.min(NZ - 2, Math.max(0, Math.floor(theta / M.D_THETA)));
+  const f = Math.min(1, Math.max(0, theta / M.D_THETA - zone));
+  const z0 = g * NZ + zone;
+  const [s0, b0] = zoneFootprint(M, z0, deg), [s1, b1] = zoneFootprint(M, z0 + 1, deg);
+  const size = s0 + (s1 - s0) * f, blur = b0 + (b1 - b0) * f;
+  const len = (size + 2 * blur * sunRad) * pxPerMm;
+  return [len * len, M.zones[z0 * 8 + 7] + (M.zones[(z0 + 1) * 8 + 7] - M.zones[z0 * 8 + 7]) * f];
+}
+
 // ---- Ghost culling for the current light direction -----------------------------
 // Ghosts that cannot reach the image for the current light direction (no valid pupil
 // region, footprint entirely outside the sensor, or - with minScore > 0 - too dim to be

@@ -180,6 +180,24 @@
           <option value="8">8</option>
           <option value="10" selected>10</option>
         </select></label>
+      <label title="The flare is accumulated at a fraction of the image resolution (ghosts are smooth) and reconstructed when displayed. Cheaper by about the square of the divisor.">Ghost buffer resolution<select id="gres">
+          <option value="1">Full</option>
+          <option value="2" selected>1/2</option>
+          <option value="3">1/3</option>
+          <option value="4">1/4</option>
+          <option value="6">1/6</option>
+          <option value="8">1/8</option>
+        </select></label>
+      <label title="How the ghost buffer is upsampled for display">Upsampling<select id="upf">
+          <option value="0">Nearest</option>
+          <option value="1">Bilinear</option>
+          <option value="2">Bicubic (Catmull-Rom)</option>
+          <option value="3">Bicubic (Catmull-Rom, no overshoot)</option>
+          <option value="4" selected>Bicubic (B-spline, smoothing)</option>
+        </select></label>
+      <div class="row">
+        <label title="Polynomial method: give each ghost a number of samples in proportion to the pixels it covers instead of a fixed number"><input type="checkbox" id="adapt" checked> Sample budget by ghost size</label>
+      </div>
       <div class="row">
         <label><input type="checkbox" id="dn" checked> Denoise</label>
         <label><input type="checkbox" id="fx"> Fixed seed</label>

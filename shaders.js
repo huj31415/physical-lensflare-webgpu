@@ -163,7 +163,7 @@ const VERT_VEC4 = ${VERT_VEC4}u;
 @group(0) @binding(2) var<storage, read> steps: array<u32>;        // STEP_STRIDE u32 per ghost: [count, packed steps...]
 @group(0) @binding(3) var<storage, read> zones: array<vec4f>;      // 2 vec4f per zone: [xmin,xmax,ymin,ymax], [valid, rMin, 0, 0]
 @group(0) @binding(4) var<storage, read> coefs: array<f32>;        // polynomial fits, then rho masks (offset P.g.y)
-@group(0) @binding(5) var<storage, read_write> acc: array<atomic<u32>>; // fixed-point RGB (x1e8)
+@group(0) @binding(5) var<storage, read_write> acc: array<atomic<u32>>; // fixed-point RGB (x P.g.w)
 @group(0) @binding(6) var<storage, read_write> verts: array<vec4f>;     // Hullin grid vertices
 @group(0) @binding(7) var<storage, read_write> hist: array<vec4f>;      // float history (temporal accumulation)
 @group(0) @binding(8) var<storage, read> ghostList: array<u32>;         // indices of the ghosts that are not culled
@@ -253,7 +253,8 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
   }
   let thinFilm = P.f.w > 0.5;       // coating modes 1 and 2 are lossless in transmission
   let multiLayer = P.f.w > 1.5;
-  let lambdaNm = 650.0 - 100.0 * f32(channel);
+  // Wavelengths (channel 0 = R 620nm, 1 = G 530nm, 2 = B 470nm)
+  let lambdaNm = select(select(530.0, 470.0, channel == 2u), 620.0, channel == 0u);
 
   for (var i = 1u; i <= stepCount; i++) {
     var packed = 0u;
@@ -1779,7 +1780,9 @@ var<workgroup> sPlane: array<atomic<u32>, 9>;   // f32 bits; per channel: value 
 // and interpolated bilinearly by the pixels. The batch's smooth primitives are dealt out to
 // the warps (25 lanes each), whose sums meet in sLatA.
 const LATTICE_MIN_RIM = 8.0;
-const LATTICE_MIN_BLUR = 2.0;   // boundary triangles: smallest blur semi-axis, pixels
+// boundary triangles: smallest blur semi-axis, pixels. Not below the lattice spacing (TILE / 4 = 4): a blur of
+// 2-3 pixels sampled every 4 shows as blocky edges (it did at half resolution, where a 2.4 pixel blur qualified)
+const LATTICE_MIN_BLUR = 4.0;
 var<workgroup> sLat: array<vec4f, 25>;
 var<workgroup> sCoarseN: atomic<u32>;
 var<workgroup> sCoarseIdx: array<u32, 64>;
@@ -2099,7 +2102,7 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
       if (col[c] > 0.0) {
         let i = pix * 3u + c;
         let old = atomicLoad(&acc[i]);
-        let add = u32(min(col[c] * 1.0e8 + 0.5, 4.2e9));
+        let add = u32(min(col[c] * P.g.w + 0.5, 4.2e9));
         atomicStore(&acc[i], select(0xFFFFFFFFu, old + add, old <= 0xFFFFFFFFu - add));
       }
     }
@@ -2107,30 +2110,46 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
 }
 
 // ---- Entry: quasi-Monte Carlo ray splatting (exact trace or polynomial) ------
-// numSamples is a multiple of 64, so all threads of a workgroup share one
-// (ghost, channel) pair and can share the ghost's step list in workgroup memory.
+// Every ghost owns 3 x N workgroup-aligned sample blocks (one per colour channel; N, a multiple of 64,
+// depends on the ghost: see the sample budget in main.js). ghostList holds the ghost indices, then (from
+// index numGhosts on) the cumulative end of each ghost's blocks, in workgroups. All threads of a workgroup
+// share one (ghost, channel) pair and can share the ghost's step list in workgroup memory.
+var<workgroup> sSlot: u32;
+
 @compute @workgroup_size(64)
 fn cs(@builtin(global_invocation_id) gid: vec3u,
       @builtin(num_workgroups) nw: vec3u,
       @builtin(workgroup_id) wid: vec3u,
       @builtin(local_invocation_index) li: u32) {
-  let numSamples = u32(P.b.z);
   let numGhosts = u32(P.d.z);
-
-  let wgFirst = (wid.y * nw.x + wid.x) * 64u;
-  let wgSlot = min(wgFirst / numSamples / 3u, max(numGhosts, 1u) - 1u);
-  let wgGhost = ghostList[wgSlot];
+  let wgIdx = wid.y * nw.x + wid.x;
+  if (li == 0u) {
+    var lo = 0u;
+    var hi = numGhosts;
+    while (lo < hi) {   // first ghost whose blocks end after this workgroup
+      let mid = (lo + hi) / 2u;
+      if (ghostList[numGhosts + mid] > wgIdx) { hi = mid; } else { lo = mid + 1u; }
+    }
+    sSlot = lo;
+  }
+  workgroupBarrier();
+  let wgSlot = sSlot;
+  let valid = wgSlot < numGhosts;
+  let wgGhost = ghostList[min(wgSlot, max(numGhosts, 1u) - 1u)];
   loadSharedLens(li);
   sSteps[li] = steps[wgGhost * STEP_STRIDE + li];
   workgroupBarrier();
 
-  let idx = gid.y * nw.x * 64u + gid.x;
-  if (idx >= numSamples * numGhosts * 3u) {
+  if (!valid) {
     return;
   }
 
-  let sampleIdx = idx % numSamples;
-  let channel = (idx / numSamples) % 3u;
+  let wgStart = select(0u, ghostList[numGhosts + wgSlot - 1u], wgSlot > 0u);
+  let numSamples = (ghostList[numGhosts + wgSlot] - wgStart) * 64u / 3u;   // samples per channel of this ghost
+  let local = (wgIdx - wgStart) * 64u + li;
+
+  let sampleIdx = local % numSamples;
+  let channel = local / numSamples;
   let ghostIdx = wgGhost;
 
   // R2 sequence over the pupil + random jitter over the light disk
@@ -2193,7 +2212,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
     return;
   }
 
-  splat(u32((iy * W + ix) * 3) + channel, u32(energy * 1.0e8 + 0.5));
+  splat(u32((iy * W + ix) * 3) + channel, u32(min(energy * P.g.w + 0.5, 4.2e9)));
 }
 
 // ---- Entry: fold this frame's fixed-point buffer into the float history -------
@@ -2205,7 +2224,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
   if (idx >= numPixels) {
     return;
   }
-  let cur = vec3f(f32(atomicLoad(&acc[idx * 3u])), f32(atomicLoad(&acc[idx * 3u + 1u])), f32(atomicLoad(&acc[idx * 3u + 2u]))) * 1.0e-8;
+  // A ghost-buffer pixel covers P.h.w x P.h.w image pixels: report the flux per image pixel
+  let cur = vec3f(f32(atomicLoad(&acc[idx * 3u])), f32(atomicLoad(&acc[idx * 3u + 1u])), f32(atomicLoad(&acc[idx * 3u + 2u]))) / (P.g.w * P.h.w * P.h.w);
   let prev = hist[idx].xyz;
   hist[idx] = vec4f(prev + (cur - prev) / (P.g.x + 1.0), 1.0);
 }
@@ -2315,7 +2335,7 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   out.ap = aps[corner];
   out.rho = rhos[corner];
   out.tau = taus[corner];
-  out.gain = b0.w / (triArea * scale * scale) * P.e.w * 1.0e8;
+  out.gain = b0.w / (triArea * scale * scale) * P.e.w * P.g.w;
   out.chan = channel;
   return out;
 }
@@ -2351,23 +2371,63 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn fetchA(x: i32, y: i32) -> vec3f {
-  let w = i32(U[4].x);
-  let h = i32(U[4].y);
-  if (x < 0 || y < 0 || x >= w || y >= h) {
-    return vec3f(0.0);
+// Reconstruction of a ghost buffer (U[7]: x, y size in texels, z image pixels per texel, w filter) at an
+// image position p (pixel units, pixel centres at +0.5). Texel centres sit at integer coordinates of t.
+fn cubicWeights(f: f32, bspline: bool) -> vec4f {
+  let f2 = f * f;
+  let f3 = f2 * f;
+  if (bspline) {
+    return vec4f((1.0 - f) * (1.0 - f) * (1.0 - f), 3.0 * f3 - 6.0 * f2 + 4.0, -3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0, f3) / 6.0;
   }
-  return A[u32(y * w + x)].xyz;
+  // Catmull-Rom
+  return vec4f(-0.5 * f3 + f2 - 0.5 * f, 1.5 * f3 - 2.5 * f2 + 1.0, -1.5 * f3 + 2.0 * f2 + 0.5 * f, 0.5 * f3 - 0.5 * f2);
 }
 
-fn fetchB(x: i32, y: i32) -> vec3f {
-  let w = i32(U[4].x);
-  let h = i32(U[4].y);
-  if (x < 0 || y < 0 || x >= w || y >= h) {
-    return vec3f(0.0);
-  }
-  return B[u32(y * w + x)].xyz;
+${['A', 'B'].map(n => `
+fn tex${n}(x: i32, y: i32) -> vec3f {
+  let gw = i32(U[7].x);
+  let gh = i32(U[7].y);
+  return ${n}[u32(clamp(y, 0, gh - 1) * gw + clamp(x, 0, gw - 1))].xyz;
 }
+
+fn up${n}(p: vec2f) -> vec3f {
+  let mode = u32(U[7].w);
+  let s = U[7].z;
+  let t = vec2f(U[7].x, U[7].y) * 0.5 + (p - vec2f(U[4].x, U[4].y) * 0.5) / s - vec2f(0.5);
+  let i = vec2i(floor(t));
+  let f = t - vec2f(i);
+  if (s <= 1.0 || mode == 0u) {
+    let n = vec2i(floor(t + vec2f(0.5)));
+    return tex${n}(n.x, n.y);
+  }
+  if (mode == 1u) {
+    return mix(mix(tex${n}(i.x, i.y), tex${n}(i.x + 1, i.y), f.x), mix(tex${n}(i.x, i.y + 1), tex${n}(i.x + 1, i.y + 1), f.x), f.y);
+  }
+  let wx = cubicWeights(f.x, mode == 4u);
+  let wy = cubicWeights(f.y, mode == 4u);
+  var sum = vec3f(0.0);
+  var lo = vec3f(1e30);
+  var hi = vec3f(-1e30);
+  for (var j = 0; j < 4; j++) {
+    var row = vec3f(0.0);
+    for (var k = 0; k < 4; k++) {
+      let v = tex${n}(i.x + k - 1, i.y + j - 1);
+      row += wx[k] * v;
+      if (j == 1 || j == 2) {
+        if (k == 1 || k == 2) {
+          lo = min(lo, v);
+          hi = max(hi, v);
+        }
+      }
+    }
+    sum += wy[j] * row;
+  }
+  if (mode == 3u) {
+    sum = clamp(sum, lo, hi);   // Catmull-Rom without the overshoot (ringing) of its negative lobes
+  }
+  return max(sum, vec3f(0.0));
+}
+`).join('')}
 
 // Sky is black; only the sun disk is drawn
 fn scene(dir: vec3f) -> vec3f {
@@ -2409,8 +2469,6 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let dir = normalize(U[0].xyz * (xm / focal) + U[1].xyz * (ym / focal) + U[2].xyz);
 
   // Optional inverse-distance-squared blur ("denoise")
-  let x = i32(pos.x);
-  let y = i32(pos.y);
   let radius = i32(U[5].z);
 
   var a = vec3f(0.0);
@@ -2419,8 +2477,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   for (var j = -radius; j <= radius; j++) {
     for (var i = -radius; i <= radius; i++) {
       let w = 1.0 / (1.0 + f32(i * i + j * j));
-      a += w * fetchA(x + i, y + j);
-      b += w * fetchB(x + i, y + j);
+      a += w * upA(pos.xy + vec2f(f32(i), f32(j)));
+      b += w * upB(pos.xy + vec2f(f32(i), f32(j)));
       weightSum += w;
     }
   }

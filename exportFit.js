@@ -160,7 +160,7 @@ function flareGlsl(name, precision, width, height, offsets, c, binName) {
 //  * A ghost sample: pick a pupil point q in [0,1]^2 of the zone's pupil box (flareLookup),
 //    evaluate flarePoly with qn = 2q - 1, keep it if rho <= 1 and the aperture point is inside
 //    the iris (flareIrisOK), and splat energy tau * boxArea / numSamples into the pixel of the
-//    sensor point, per channel (R, G, B = 650, 550, 450 nm).
+//    sensor point, per channel (R, G, B = 620, 530, 470 nm).
 //  * Sun disk blur: flareSunJ gives J (mm per unit sun-disk offset when multiplied by the sun's
 //    angular radius) so the ghost image moves by J u for a point u of the unit sun disk.
 // ===========================================================================
