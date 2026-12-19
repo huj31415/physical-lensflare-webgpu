@@ -6,6 +6,7 @@ const $ = id => document.getElementById(id);
 const getVal = id => +$(id).value;
 
 const DEFAULT_LENS = 0;
+const MC_FOV_DEG = 70;            // Minecraft's default horizontal field of view
 const MAX_JITTER_PASSES = 16;
 const PARAM_BYTES = 128;          // 8 x vec4f
 const PARAM_STRIDE = 256;         // dynamic-offset alignment: one param block per Hullin pass
@@ -320,7 +321,7 @@ function selectCoating(model) {
 // Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
 const zoneOptions = () => ({ auto: $('zauto').checked, maxDeg: getVal('zmax'), count: getVal('zcount') });
 function setFitControlsDisabled(disabled) {
-  ['lensSel', 'coat', 'coatCustom', 'zauto'].forEach(id => { $(id).disabled = disabled; });
+  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70'].forEach(id => { $(id).disabled = disabled; });
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = disabled || $('zauto').checked; });
 }
 // Show the zone layout of the fitted model
@@ -333,7 +334,7 @@ async function loadLens(index) {
   isBusy = true;
   setFitControlsDisabled(true);
   try {
-    const model = buildLensModel(pbrtDatStrings[index], index);
+    const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0);
     selectCoating(model);
     const label = lensLabel(pbrtDatStrings[index], index);
     await fitGhostPolynomials(model, (done, total, what) => {
@@ -589,11 +590,11 @@ function renderFrame() {
       ? `Isolated: surfaces [${M.ghosts[iso]}], brightness ${(100 * M.ghostScore[iso] / M.ghostScore[0]).toPrecision(2)}% of the brightest\n` : '';
     $('info').textContent =
       `Sun angle off axis ${sunAngleDeg.toFixed(1)}° (ghosts fitted up to ${(M.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}°, ${M.NUM_ZONES} zones)\n` +
+      `Focal length ${M.FOCAL_LENGTH.toFixed(1)} mm (${(2 * Math.atan(SENSOR_WIDTH / 2 / M.FOCAL_LENGTH) * 180 / Math.PI).toFixed(0)}° across the image)\n` +
       `Coating: ${M.coatMode === 2 ? M.coatName + ' (transfer matrix)' : M.coatMode === 1 ? 'single layer' : 'flat factor'}\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
-      `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / 3 / Math.max(frame.count, 1) / 1024).toFixed(0)}k samples per ghost and channel on average
-` +
+      `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / 3 / Math.max(frame.count, 1) / 1024).toFixed(0)}k samples per ghost and channel on average\n` +
       `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
       (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
     lastFpsTime = now;
@@ -659,6 +660,8 @@ function tryRefitCoating() {
 }
 showCustomCoating();
 // The zone layout is baked into the fit too: any change refits
+// The lens scale is baked into the fit too
+$('fov70').onchange = () => { if (!isBusy) loadLens(lensIndex); };
 $('zauto').onchange = () => {
   if (isBusy) return;
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = $('zauto').checked; });

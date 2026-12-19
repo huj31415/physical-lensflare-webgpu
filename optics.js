@@ -165,7 +165,12 @@ function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
   return [header, '# radius thickness N aperture', ...lines].join('\n') + '\n';
 }
 
-function parsePBRTLens(datText) {
+// Focal length of a lens that sees `fovDeg` across the sensor width (a full-frame 70 degrees: 25.7 mm)
+const fovFocalLength = fovDeg => SENSOR_WIDTH / 2 / Math.tan(fovDeg * Math.PI / 360);
+
+// targetFocal > 0 scales the whole lens (radii, thicknesses, apertures) to that focal length; the optics are
+// the same, so ghosts keep their shapes and the f-number, only the field of view changes
+function parsePBRTLens(datText, targetFocal = 0) {
   const LENS = [];                 // [radius, thicknessToNext, n, semiAperture]
   let IRIS_IDX = -1;
 
@@ -198,10 +203,21 @@ function parsePBRTLens(datText) {
     if (k < LENS.length - 1) y += thickness * u;
     n1 = n2;
   }
-  const BFD = -y / u;
+  let BFD = -y / u;
+  let FOCAL_LENGTH = -1.0 / u;
+  if (targetFocal > 0) {
+    const s = targetFocal / FOCAL_LENGTH;
+    for (const surf of LENS) {
+      if (Math.abs(surf[0]) < 1e5) surf[0] *= s;   // flat surfaces and the stop keep their placeholder radius
+      surf[1] *= s;
+      surf[3] *= s;
+    }
+    BFD *= s;
+    FOCAL_LENGTH = targetFocal;
+  }
   LENS[LENS.length - 1][1] = BFD;  // sensor sits at the paraxial focus (object at infinity)
 
-  return { LENS, IRIS_IDX, FOCAL_LENGTH: -1.0 / u, BFD };
+  return { LENS, IRIS_IDX, FOCAL_LENGTH, BFD };
 }
 
 // z offset of a spherical surface of radius R at height h from its vertex (hemisphere if h >= |R|)
@@ -216,8 +232,8 @@ function dispersedIndex(n, wl) {
 }
 
 // ---- Model: geometry, dispersion, ghost enumeration ------------------------
-function buildLensModel(datText, index) {
-  const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText);
+function buildLensModel(datText, index, targetFocal = 0) {
+  const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText, targetFocal);
   const NUM_SURFACES = LENS.length;
   if (NUM_SURFACES > MAX_SURFACES) throw new Error(`lens has ${NUM_SURFACES} surfaces (max ${MAX_SURFACES})`);
 
