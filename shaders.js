@@ -942,6 +942,67 @@ fn triInfo(gs: u32, base: u32, vps: u32, N: u32, ci: u32, cj: u32, tri: u32) -> 
   return info;
 }
 
+// Smooth density. The grid gives every triangle the same pupil area, so the image density is
+// constant per triangle (its pupil area / its image area) and steps from triangle to triangle:
+// a visible grid wherever the density changes quickly (bright ghosts at high exposure). Instead the
+// triangle carries a linear density with the same integral: the plane through the densities of its
+// three edge neighbours supplies the slope, the triangle's own density the mean. The linear density
+// is applied as a factor on the corner values of tau (which the pixels already interpolate), then
+// renormalised so the triangle's energy is unchanged. A neighbour that is missing, folded
+// over (the caustic) or a sliver leaves the triangle flat.
+fn smoothTau(base: u32, vps: u32, N: u32, ci: u32, cj: u32, tri: u32, q: array<vec2f, 3>, area: f32, tau: vec3f) -> vec3f {
+  let i = i32(ci);
+  let j = i32(cj);
+  var nbOpp: array<vec2i, 3>;
+  if (tri == 0u) {
+    nbOpp = array<vec2i, 3>(vec2i(i + 2, j + 1), vec2i(i, j + 1), vec2i(i, j - 1));
+  } else {
+    nbOpp = array<vec2i, 3>(vec2i(i + 1, j + 2), vec2i(i - 1, j), vec2i(i + 1, j));
+  }
+  let Ni = i32(N);
+  let cT = (q[0] + q[1] + q[2]) / 3.0;
+  let dT = 1.0 / area;
+  var xs: array<vec2f, 3>;
+  var ys: array<f32, 3>;
+  for (var k = 0u; k < 3u; k++) {
+    let nv = nbOpp[k];
+    if (nv.x < 0 || nv.y < 0 || nv.x > Ni || nv.y > Ni) {
+      return tau;
+    }
+    let vo = (base + u32(nv.y) * vps + u32(nv.x)) * VERT_VEC4;
+    if (verts[vo + 1u].z <= 0.5) {
+      return tau;
+    }
+    let ea = q[(k + 1u) % 3u];
+    let eb = q[(k + 2u) % 3u];
+    let qn = toPixel(verts[vo].xy);
+    let e = eb - ea;
+    let sOwn = e.x * (q[k].y - ea.y) - e.y * (q[k].x - ea.x);
+    let sNb = e.x * (qn.y - ea.y) - e.y * (qn.x - ea.x);
+    if (sOwn * sNb >= 0.0 || abs(sNb) < 2.0) {
+      return tau;
+    }
+    xs[k] = (ea + eb + qn) / 3.0 - cT;
+    ys[k] = 2.0 / abs(sNb) - dT;   // 1 / neighbour area, relative to this triangle's
+  }
+  let d1 = xs[1] - xs[0];
+  let d2 = xs[2] - xs[0];
+  let det = d1.x * d2.y - d1.y * d2.x;
+  if (abs(det) < 1.0e-3 * area) {
+    return tau;
+  }
+  let y1 = ys[1] - ys[0];
+  let y2 = ys[2] - ys[0];
+  let g = vec2f(y1 * d2.y - y2 * d1.y, d1.x * y2 - d2.x * y1) / det;
+  let sh = clamp(vec3f(1.0) + area * vec3f(dot(g, q[0] - cT), dot(g, q[1] - cT), dot(g, q[2] - cT)), vec3f(0.25), vec3f(3.0));
+  let wt = tau * sh;
+  let m1 = wt.x + wt.y + wt.z;
+  if (m1 <= 1.0e-12) {
+    return tau;
+  }
+  return wt * ((tau.x + tau.y + tau.z) / m1);
+}
+
 // triId -> (ghost slot, channel, cell, triangle); same numbering as the hardware path
 fn buildTri(triId: u32) -> Tri {
   var t: Tri;
@@ -1009,7 +1070,7 @@ fn buildTri(triId: u32) -> Tri {
   if (b0.z < 0.5 || b1.z < 0.5 || b2.z < 0.5) {
     return t;
   }
-  let tauV = vec3f(b0.y, b1.y, b2.y);
+  var tauV = vec3f(b0.y, b1.y, b2.y);
   if (max(tauV.x, max(tauV.y, tauV.z)) <= 0.0) {
     return t;
   }
@@ -1022,6 +1083,9 @@ fn buildTri(triId: u32) -> Tri {
   let q2 = toPixel(a2.xy);
   let det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
   let triArea = abs(det) * 0.5;
+  if (triArea >= 1.0) {
+    tauV = smoothTau(base, vertsPerSide, gridN, ci, cj, triIdx, array<vec2f, 3>(q0, q1, q2), triArea, tauV);
+  }
   let bbMin = min(q0, min(q1, q2));
   let bbMax = max(q0, max(q1, q2));
   if (bbMax.x - bbMin.x > 2.0 * W || bbMax.y - bbMin.y > 2.0 * H) {
@@ -1053,7 +1117,7 @@ fn buildTri(triId: u32) -> Tri {
   }
 
   let edge = max(max(length(q1 - q0), length(q2 - q1)), length(q0 - q2));
-  let pointMode = triArea < 1.0;
+  let pointMode = triArea < 1.0 && edge < 3.0;
   var lo: vec2f;
   var hi: vec2f;
 

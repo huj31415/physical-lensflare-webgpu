@@ -517,6 +517,66 @@ uint triInfo(uint gs, uint base, uint vps, uint N, uint ci, uint cj, uint tri) {
   return info;
 }
 
+// Smooth density. The grid gives every triangle the same pupil area, so the image density is
+// constant per triangle and steps from triangle to triangle (a visible grid where it changes fast).
+// Instead the triangle carries a linear density with the same integral: the plane through the
+// densities of its three edge neighbours supplies the slope, the triangle's own density the mean.
+// It is applied as a factor on the corner values of tau (which the pixels already interpolate),
+// renormalised so the energy is unchanged. A missing, folded-over (the caustic) or sliver
+// neighbour leaves the triangle flat.
+vec3 smoothTau(uint base, uint vps, uint N, uint ci, uint cj, uint tri, vec2 q[3], float area, vec3 tau) {
+  int i = int(ci);
+  int j = int(cj);
+  ivec2 nbOpp[3];
+  if (tri == 0u) {
+    nbOpp = ivec2[3](ivec2(i + 2, j + 1), ivec2(i, j + 1), ivec2(i, j - 1));
+  } else {
+    nbOpp = ivec2[3](ivec2(i + 1, j + 2), ivec2(i - 1, j), ivec2(i + 1, j));
+  }
+  int Ni = int(N);
+  vec2 cT = (q[0] + q[1] + q[2]) / 3.0;
+  float dT = 1.0 / area;
+  vec2 xs[3];
+  float ys[3];
+  for (uint k = 0u; k < 3u; k++) {
+    ivec2 nv = nbOpp[k];
+    if (nv.x < 0 || nv.y < 0 || nv.x > Ni || nv.y > Ni) {
+      return tau;
+    }
+    uint vo = (base + uint(nv.y) * vps + uint(nv.x)) * VERT_VEC4;
+    if (verts[vo + 1u].z <= 0.5) {
+      return tau;
+    }
+    vec2 ea = q[(k + 1u) % 3u];
+    vec2 eb = q[(k + 2u) % 3u];
+    vec2 qn = toPixel(verts[vo].xy);
+    vec2 e = eb - ea;
+    float sOwn = e.x * (q[k].y - ea.y) - e.y * (q[k].x - ea.x);
+    float sNb = e.x * (qn.y - ea.y) - e.y * (qn.x - ea.x);
+    if (sOwn * sNb >= 0.0 || abs(sNb) < 2.0) {
+      return tau;
+    }
+    xs[k] = (ea + eb + qn) / 3.0 - cT;
+    ys[k] = 2.0 / abs(sNb) - dT;   // 1 / neighbour area, relative to this triangle's
+  }
+  vec2 d1 = xs[1] - xs[0];
+  vec2 d2 = xs[2] - xs[0];
+  float det = d1.x * d2.y - d1.y * d2.x;
+  if (abs(det) < 1.0e-3 * area) {
+    return tau;
+  }
+  float y1 = ys[1] - ys[0];
+  float y2 = ys[2] - ys[0];
+  vec2 g = vec2(y1 * d2.y - y2 * d1.y, d1.x * y2 - d2.x * y1) / det;
+  vec3 sh = clamp(vec3(1.0) + area * vec3(dot(g, q[0] - cT), dot(g, q[1] - cT), dot(g, q[2] - cT)), vec3(0.25), vec3(3.0));
+  vec3 wt = tau * sh;
+  float m1 = wt.x + wt.y + wt.z;
+  if (m1 <= 1.0e-12) {
+    return tau;
+  }
+  return wt * ((tau.x + tau.y + tau.z) / m1);
+}
+
 // triId -> (ghost slot, channel, cell, triangle)
 Tri buildTri(uint triId) {
   Tri t = makeTri();
@@ -593,6 +653,9 @@ Tri buildTri(uint triId) {
   vec2 q2 = toPixel(a2.xy);
   float det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
   float triArea = abs(det) * 0.5;
+  if (triArea >= 1.0) {
+    tauV = smoothTau(base, vertsPerSide, gridN, ci, cj, triIdx, vec2[3](q0, q1, q2), triArea, tauV);
+  }
   vec2 bbMin = min(q0, min(q1, q2));
   vec2 bbMax = max(q0, max(q1, q2));
   if (bbMax.x - bbMin.x > 2.0 * W || bbMax.y - bbMin.y > 2.0 * H) {
@@ -624,7 +687,7 @@ Tri buildTri(uint triId) {
   }
 
   float edge = max(max(length(q1 - q0), length(q2 - q1)), length(q0 - q2));
-  bool pointMode = triArea < 1.0;
+  bool pointMode = triArea < 1.0 && edge < 3.0;   // a long sliver is not a point
   vec2 lo;
   vec2 hi;
   vec2 apc[3] = vec2[3](a0.zw, a1.zw, a2.zw);
