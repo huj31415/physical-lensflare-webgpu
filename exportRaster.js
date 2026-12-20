@@ -33,24 +33,25 @@ function flareRasterConfig(M, s) {
   const div = Math.max(1, s.resDiv | 0 || 1), upsample = s.upsample ?? 4;
   const gW = Math.ceil(maxW / div), gH = Math.ceil(maxH / div);
   const maxTiles = Math.ceil(gW / GATHER_TILE) * Math.ceil(gH / GATHER_TILE);
-  const numTris = G * 3 * N * N * 2;
+  const NC = M.NCH;
+  const numTris = G * NC * N * N * 2;
   const primCap = Math.min(numTris, 1 << 18);
   const tileListCap = 1 << 22;
   const ctlList = 1, ctlTC = 4 * Math.ceil((1 + G) / 4), ctlTO = ctlTC + 2 * maxTiles + 1;
   const ctlSize = ctlTO + maxTiles + 1;
   const buffers = [
     ['FLARE_SSBO_CTL', 'ghost count, ghost list, tile counters, tile offsets (uint)', ctlSize * 4],
-    ['FLARE_SSBO_VERTS', 'grid vertices (5 vec4 each)', G * 3 * (N + 1) ** 2 * VERT_VEC4 * 16],
-    ['FLARE_SSBO_NODES', 'sun-blur energy pyramid (2 vec4 per node)', sun ? G * 3 * flareNodesPerGrid(N) * 32 : 16],
+    ['FLARE_SSBO_VERTS', 'grid vertices (5 vec4 each)', G * NC * (N + 1) ** 2 * VERT_VEC4 * 16],
+    ['FLARE_SSBO_NODES', 'sun-blur energy pyramid (2 vec4 per node)', sun ? G * NC * flareNodesPerGrid(N) * 32 : 16],
     ['FLARE_SSBO_PRIMS', 'primitive records (12 vec4 each)', primCap * 12 * 16],
     ['FLARE_SSBO_TILES', 'primitive ids per tile (uint)', tileListCap * 4],
   ];
   const passes = [
     ['cull', 'FLARE_PASS_CULL', [1, 1], 'pick the visible ghosts, clear the tile counters'],
-    ['vertices', 'FLARE_PASS_GV', flareWg64(G * 3 * (N + 1) ** 2), 'grid vertices: polynomial fit, or traced with FLARE_TRACED'],
+    ['vertices', 'FLARE_PASS_GV', flareWg64(G * NC * (N + 1) ** 2), 'grid vertices: polynomial fit, or traced with FLARE_TRACED'],
   ];
   if (sun) {
-    passes.push(['pyramid', 'FLARE_PASS_PYRAMID', [G * 3, 1], 'sun-blur energy pyramid (one workgroup per grid), then which cells are drawn as triangles']);
+    passes.push(['pyramid', 'FLARE_PASS_PYRAMID', [G * NC, 1], 'sun-blur energy pyramid (one workgroup per grid), then which cells are drawn as triangles']);
   }
   passes.push(
     ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records, primitives per tile'],
@@ -140,6 +141,7 @@ const uint GATHER_BATCH = 64u;
 const uint TRI_VEC4 = 12u;
 const uint VERT_VEC4 = ${VERT_VEC4}u;
 const float SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
+const float MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 const float SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
 const float SPLAT_RIM = ${glslFloat(SPLAT_RIM)};    // splat soft-rim width, in point spacings
 const bool SUN = FLARE_SUN_MODE > 0;
@@ -588,7 +590,7 @@ Tri buildTri(uint triId) {
   uint r1 = triId / 2u;
   uint cellIdx = r1 % (gridN * gridN);
   uint r2 = r1 / (gridN * gridN);
-  uint channel = r2 % 3u;
+  uint channel = r2 % uint(FLARE_NUM_CHANNELS);
 
   uint ci = cellIdx % gridN;
   uint cj = cellIdx / gridN;
@@ -655,6 +657,49 @@ Tri buildTri(uint triId) {
   float triArea = abs(det) * 0.5;
   if (triArea >= 1.0) {
     tauV = smoothTau(base, vertsPerSide, gridN, ci, cj, triIdx, vec2[3](q0, q1, q2), triArea, tauV);
+  }
+  // A sliver (the mesh folds over along the ghost's caustic: the triangles there are long and have no area, down
+  // to exactly none) holds its energy in almost no area. Its density E / area then is huge and the planes divided
+  // by det blow up, so a pixel centre that happens to fall inside, or the translated triangle of the sun blur
+  // evaluated in float, gives a spike a thousand times brighter than the ghost. Give it a minimum thickness:
+  // the vertex opposite its longest edge moves away from that edge, the energy stays.
+  {
+    float d01 = dot(q1 - q0, q1 - q0);
+    float d12 = dot(q2 - q1, q2 - q1);
+    float d20 = dot(q0 - q2, q0 - q2);
+    float dm = max(d01, max(d12, d20));
+    if (dm >= 9.0 && 4.0 * triArea * triArea < MIN_THICKNESS * MIN_THICKNESS * dm) {
+      vec2 pa = q0;
+      vec2 pb = q1;
+      vec2 pc = q2;
+      uint apexIdx = 2u;   // the vertex opposite the longest edge
+      if (dm == d12) {
+        pa = q1;
+        pb = q2;
+        pc = q0;
+        apexIdx = 0u;
+      } else if (dm == d20) {
+        pa = q2;
+        pb = q0;
+        pc = q1;
+        apexIdx = 1u;
+      }
+      vec2 dir = (pb - pa) / sqrt(dm);
+      vec2 nrm = vec2(-dir.y, dir.x);
+      if (dot(pc - pa, nrm) < 0.0) {
+        nrm = -nrm;
+      }
+      vec2 apex = pa + dir * dot(pc - pa, dir) + nrm * MIN_THICKNESS;
+      if (apexIdx == 0u) {
+        q0 = apex;
+      } else if (apexIdx == 1u) {
+        q1 = apex;
+      } else {
+        q2 = apex;
+      }
+      det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
+      triArea = abs(det) * 0.5;
+    }
   }
   vec2 bbMin = min(q0, min(q1, q2));
   vec2 bbMax = max(q0, max(q1, q2));
@@ -893,7 +938,12 @@ bool tileOverlaps(OverlapTest t, int tx, int ty) {
 }
 
 uint numTris() {
-  return FLARE_GRID * FLARE_GRID * 2u * ctl[0] * 3u;
+  return FLARE_GRID * FLARE_GRID * 2u * ctl[0] * uint(FLARE_NUM_CHANNELS);
+}
+
+// what spectral channel c adds to (R, G, B)
+vec3 chanRGB(uint c) {
+  return FLARE_CH_RGB[c];
 }
 
 // ============================================================================================
@@ -953,7 +1003,11 @@ layout(local_size_x = 64) in;
 
 #if FLARE_TRACED
 // ---- Exact sequential trace through one ghost's reflect / refract sequence -----------------
-shared vec4 sLens[FLARE_NUM_SURFACES * 2];   // per surface: [z, radius, semi-aperture, is iris], [n R, n G, n B, coating lambda0]
+shared vec4 sLens[FLARE_NUM_SURFACES * 3];   // per surface: [z, radius, semi-aperture, is iris], [n of channels 0..3], [n of channel 4, coating lambda0, n of the middle channel, 0]
+
+float chanIndex(vec4 b, vec4 c, uint ch) {
+  return ch < 4u ? b[ch] : c.x;
+}
 
 const float COAT = ${glslFloat(COAT_FLAT)};             // flat coating factor (coating mode 0)
 const float COAT_MIN_INDEX = ${glslFloat(COAT_MIN_INDEX)};
@@ -997,15 +1051,15 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
   vec2 aperturePos = vec2(0.0);
   int stepCount = flareStep(int(ghostIdx), 0);
   bool thinFilm = FLARE_COAT_MODE > 0;
-  // Wavelengths (channel 0 = R 620nm, 1 = G 530nm, 2 = B 470nm) 620 530 470
-  float lambdaNm = (channel == 0u) ? 620.0 : ((channel == 1u) ? 530.0 : 470.0);
+  float lambdaNm = FLARE_CH_LAMBDA[channel];
 
   for (int i = 1; i <= stepCount; i++) {
     uint stepBits = uint(flareStep(int(ghostIdx), i));   // ('packed' is reserved in GLSL)
     uint elemIdx = stepBits & 255u;
     uint mode = stepBits >> 8u;   // bit 0: reverse direction, bit 1: reflect (1) vs refract (0)
-    vec4 elemGeo = sLens[elemIdx * 2u];
-    vec4 elemIOR = sLens[elemIdx * 2u + 1u];
+    vec4 elemGeo = sLens[elemIdx * 3u];
+    vec4 elemIOR = sLens[elemIdx * 3u + 1u];
+    vec4 elemX = sLens[elemIdx * 3u + 2u];
 
     // flat aperture stop
     if (elemGeo.w > 0.5) {
@@ -1035,11 +1089,12 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
     float nBefore = 1.0;
     float nBeforeG = 1.0;
     if (elemIdx > 0u) {
-      vec4 prevIOR = sLens[(elemIdx - 1u) * 2u + 1u];
-      nBefore = prevIOR[channel];
-      nBeforeG = prevIOR.y;
+      vec4 prevIOR = sLens[(elemIdx - 1u) * 3u + 1u];
+      vec4 prevX = sLens[(elemIdx - 1u) * 3u + 2u];
+      nBefore = chanIndex(prevIOR, prevX, channel);
+      nBeforeG = prevX.z;
     }
-    float nAfter = elemIOR[channel];
+    float nAfter = chanIndex(elemIOR, elemX, channel);
     float n1 = nBefore;
     float n2 = nAfter;
     if ((mode & 1u) == 1u) {
@@ -1064,8 +1119,8 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
       if (FLARE_COAT_MODE == 2) {
         refl = flareCoatReflectance(int(elemIdx), int(mode & 1u), cosI, int(channel));
       } else if (thinFilm) {
-        float nCoat = max(sqrt(nBeforeG * elemIOR.y), COAT_MIN_INDEX);
-        refl = coatedReflectance(cosI, lambdaNm, elemIOR.w / (4.0 * nCoat), n1, nCoat, n2);
+        float nCoat = max(sqrt(nBeforeG * elemX.z), COAT_MIN_INDEX);
+        refl = coatedReflectance(cosI, lambdaNm, elemX.y / (4.0 * nCoat), n1, nCoat, n2);
       }
       tau *= refl;
       d = d + 2.0 * cosI * normal;
@@ -1105,7 +1160,7 @@ void main() {
     return;
   }
 #if FLARE_TRACED
-  for (uint i = gl_LocalInvocationIndex; i < uint(FLARE_NUM_SURFACES * 2); i += 64u) {
+  for (uint i = gl_LocalInvocationIndex; i < uint(FLARE_NUM_SURFACES * 3); i += 64u) {
     sLens[i] = flareTexel((FLARE_OFS_LENS >> 2) + int(i));
   }
   WG_BARRIER
@@ -1114,16 +1169,16 @@ void main() {
   uint vertsPerSide = gridN + 1u;
   uint vertsPerGrid = vertsPerSide * vertsPerSide;
   uint idx = flatIndex();
-  if (idx >= vertsPerGrid * ctl[0] * 3u) {
+  if (idx >= vertsPerGrid * ctl[0] * uint(FLARE_NUM_CHANNELS)) {
     return;
   }
   uint vIdx = idx % vertsPerGrid;
   uint rem = idx / vertsPerGrid;
-  uint channel = rem % 3u;
-  uint ghostSlot = rem / 3u;
+  uint channel = rem % uint(FLARE_NUM_CHANNELS);
+  uint ghostSlot = rem / uint(FLARE_NUM_CHANNELS);
   uint ghostIdx = ctl[FLARE_CTL_LIST + ghostSlot];
 
-  uint outBase = ((ghostSlot * 3u + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
+  uint outBase = ((ghostSlot * uint(FLARE_NUM_CHANNELS) + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
   verts[outBase + 1u] = vec4(0.0);   // invalid unless evaluated below
 
   vec3 L = normalize(fL);
@@ -1235,7 +1290,7 @@ void main() {
   }
   uint N = FLARE_GRID;
   uint gs = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-  if (gs >= ctl[0] * 3u) {
+  if (gs >= ctl[0] * uint(FLARE_NUM_CHANNELS)) {
     return;
   }
   uint li = gl_LocalInvocationIndex;
@@ -1804,11 +1859,15 @@ void main() {
       vec4 tp = tilePlane(li * TRI_VEC4, tileLo + vec2(0.5), tileHi - vec2(0.5));
       bool perPixel = true;
       if (tp.x >= 0.0) {
-        uint ch = uint(tp.x) * 3u;
-        planeAdd(ch, tp.y);
-        if (tp.z != 0.0 || tp.w != 0.0) {
-          planeAdd(ch + 1u, tp.z);
-          planeAdd(ch + 2u, tp.w);
+        vec3 cw = chanRGB(uint(tp.x + 0.5));
+        for (uint c = 0u; c < 3u; c++) {
+          if (cw[c] != 0.0) {
+            planeAdd(c * 3u, tp.y * cw[c]);
+            if (tp.z != 0.0 || tp.w != 0.0) {
+              planeAdd(c * 3u + 1u, tp.z * cw[c]);
+              planeAdd(c * 3u + 2u, tp.w * cw[c]);
+            }
+          }
         }
         perPixel = false;
       } else if (SUN) {
@@ -1880,9 +1939,8 @@ void main() {
         if (q.x < bb.x || q.y < bb.y || q.x > bb.z || q.y > bb.w) {
           continue;
         }
-        // channel as a mask (a dynamic index into a vec3 goes through memory)
         float ch = sTri[k * TRI_VEC4 + 2u].z;
-        vec3 v = shadeTri(k, q) * vec3(ch < 0.5, ch > 0.5 && ch < 1.5, ch > 1.5);
+        vec3 v = shadeTri(k, q) * chanRGB(uint(ch + 0.5));
         if (isLat) {
           lat += v;
         } else {

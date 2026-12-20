@@ -7,6 +7,18 @@
 
 // ---- Configuration shared by the CPU fit and the WGSL code ----------------
 const WAVELENGTHS_NM = [620, 530, 470];        // R, G, B
+// Spectral channels of a model. 3: R, G, B. 5: one more between R and G and one between G and B. The index of
+// refraction is linear in 1 / lambda^2 (dispersedIndex), so a ghost's colour images are displaced by amounts
+// linear in 1 / lambda^2: 530 nm is already the middle one of 620 and 470 nm, and 570 and 497 nm are the quarter
+// points, so the five images are evenly spaced when dispersed. rgb[c] = what channel c adds to (R, G, B) per unit
+// energy: the piecewise linear R, G, B hat functions over that displacement axis, integrated over the five
+// samples and normalised so that each colour component sums to 1 (an undispersed ghost keeps its colour).
+// The channel energies are all traced separately, so the colour weights are applied where they are accumulated.
+const CHANNEL_SETS = {
+  3: { wl: [620, 530, 470], rgb: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], mid: 1 },
+  5: { wl: [620, 570, 530, 497, 470], rgb: [[2 / 3, 0, 0], [1 / 3, 1 / 4, 0], [0, 1 / 2, 0], [0, 1 / 4, 1 / 3], [0, 0, 2 / 3]], mid: 2 },
+};
+const MAX_CHANNELS = 5;
 const SENSOR_WIDTH = 36;                       // mm
 // Off-axis angle slices ("zones") of the light direction. Every model carries its own zone layout
 // (M.NUM_ZONES, M.D_THETA, M.MAX_ZONE_ANGLE = D_THETA * (NUM_ZONES - 1)): with automatic zones the fit runs on
@@ -84,7 +96,7 @@ const COAT_SPREAD_NM = 40;      // per-surface variation so ghosts get different
 // surface is baked into a lookup table over cos(incidence) that both the CPU and the GPU tracer read.
 const COAT_MULTI = 2;
 const COAT_LUT_N = 128;         // samples over cos(incidence) = 0..1
-const COAT_LUT_FLOATS = 4;      // per sample: [R, G, B, unused] (one vec4)
+const coatLutFloats = nch => Math.ceil(nch / 4) * 4;   // per sample: one value per channel, padded to whole vec4
 const COAT_BAND_NM = 50;        // a colour channel averages the reflectance over +-50 nm around its wavelength
 const COAT_BAND_SAMPLES = 5;
 const COAT_MAX_LAYERS = 12;
@@ -232,7 +244,7 @@ function dispersedIndex(n, wl) {
 }
 
 // ---- Model: geometry, dispersion, ghost enumeration ------------------------
-function buildLensModel(datText, index, targetFocal = 0) {
+function buildLensModel(datText, index, targetFocal = 0, nch = 3) {
   const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText, targetFocal);
   const NUM_SURFACES = LENS.length;
   if (NUM_SURFACES > MAX_SURFACES) throw new Error(`lens has ${NUM_SURFACES} surfaces (max ${MAX_SURFACES})`);
@@ -241,7 +253,8 @@ function buildLensModel(datText, index, targetFocal = 0) {
   for (let k = 0; k < NUM_SURFACES; k++) Z_POS.push(Z_POS[k] + LENS[k][1]);
 
   // Dispersion-adjusted index per [channel][surface] (simple Cauchy-like model)
-  const IOR = WAVELENGTHS_NM.map(wl => LENS.map(s => dispersedIndex(s[2], wl)));
+  const CH = CHANNEL_SETS[nch];
+  const IOR = CH.wl.map(wl => LENS.map(s => dispersedIndex(s[2], wl)));
 
   // Per-surface quarter-wave design wavelength
   const coatLambda0 = LENS.map((_, k) => COAT_LAMBDA0_NM + COAT_SPREAD_NM * Math.sin(2.39996 * (k + 1)));
@@ -274,6 +287,7 @@ function buildLensModel(datText, index, targetFocal = 0) {
     PUPIL_SAG: sphereSag(LENS[0][0], LENS[0][3]),
     Z_POS, Z_SENSOR: Z_POS[NUM_SURFACES],
     IOR, coatLambda0, ghosts, NUM_GHOSTS: ghosts.length, GHOST_STEPS,
+    NCH: nch, CH, GCH: CH.mid, SUN_J_FLOATS: 4 * nch,   // channels; the middle (green) one carries the box search and the footprint
     coatMode: 1, coatDesign: null, coatName: '', coatLUT: null, zones: null, coefs: null, maskBase: 0, fitMs: 0,
   };
 }
@@ -426,8 +440,9 @@ function nelderMead(fn, x0, step, maxIter) {
   return { x: P[b], value: V[b] };
 }
 
-// Reflectance table of every surface for both incidence sides. Curve (k, side) is COAT_LUT_N + 1 vec4:
-// a header [ccR, ccG, ccB, 0], then COAT_LUT_N samples [R, G, B, 0] of the reflectance (mean of s and p,
+// Reflectance table of every surface for both incidence sides. Curve (k, side) is COAT_LUT_N + 1 entries of
+// coatLutFloats(NCH) floats (whole vec4): a header with the critical cosine cc of every channel, then COAT_LUT_N
+// samples with the reflectance of every channel (mean of s and p,
 // averaged over the channel's spectral band). side 0: the light arrives from the side of surface k - 1
 // (n1 = n before), side 1: from the other side. Coated: surfaces with air on exactly one side; the stack
 // is deposited on the glass (the first layer faces the air).
@@ -436,7 +451,7 @@ function nelderMead(fn, x0, step, maxIter) {
 // totally reflected (R = 1); above it R is a smooth function of w, so the table resolves the sharp edge of
 // total internal reflection that a table uniform in c would smear.
 function buildCoatingLUT(M) {
-  const N = COAT_LUT_N, F = COAT_LUT_FLOATS, S = COAT_BAND_SAMPLES;
+  const N = COAT_LUT_N, F = coatLutFloats(M.NCH), S = COAT_BAND_SAMPLES;
   const lut = new Float32Array(M.NUM_SURFACES * 2 * (N + 1) * F);
   const tuned = new Map();      // glass index -> layers tuned for it
   M.coatLayersUsed = [];        // per surface (diagnostics / export): the layers [n, quarter waves] from the air side, or null
@@ -462,11 +477,11 @@ function buildCoatingLUT(M) {
       const n0 = side ? nB : nA, ns = side ? nA : nB;
       const d = stack.map(([n, qw]) => qw * M.coatLambda0[k] / (4 * n));
       const o0 = (k * 2 + side) * (N + 1) * F;
-      for (let ch = 0; ch < 3; ch++) {
+      for (let ch = 0; ch < M.NCH; ch++) {
         const wls = [], nl = [], n0w = [], nsw = [];
         let cc = 1;
         for (let s = 0; s < S; s++) {
-          const wl = WAVELENGTHS_NM[ch] + COAT_BAND_NM * (2 * s / (S - 1) - 1);
+          const wl = M.CH.wl[ch] + COAT_BAND_NM * (2 * s / (S - 1) - 1);
           wls.push(wl);
           nl.push(stack.map(([n]) => dispersedIndex(n, wl)));
           n0w.push(dispersedIndex(n0, wl)); nsw.push(dispersedIndex(ns, wl));
@@ -498,15 +513,15 @@ function setModelCoating(M, mode, design = null) {
 }
 
 // Reflectance of surface k (incidence side `side`) at cos(incidence) c, colour channel ch
-function coatLUTReflectance(lut, k, side, c, ch) {
-  const o0 = (k * 2 + side) * (COAT_LUT_N + 1) * COAT_LUT_FLOATS;
+function coatLUTReflectance(lut, F, k, side, c, ch) {
+  const o0 = (k * 2 + side) * (COAT_LUT_N + 1) * F;
   const cc = lut[o0 + ch];
   if (c <= cc) return 1;                                              // total internal reflection
   const w = Math.sqrt(Math.max(c * c - cc * cc, 0) / (1 - cc * cc));
   const x = Math.min(w, 1) * (COAT_LUT_N - 1);
   const i = Math.min(Math.floor(x), COAT_LUT_N - 2), f = x - i;
-  const o = o0 + (1 + i) * COAT_LUT_FLOATS + ch;
-  return lut[o] + (lut[o + COAT_LUT_FLOATS] - lut[o]) * f;
+  const o = o0 + (1 + i) * F + ch;
+  return lut[o] + (lut[o + F] - lut[o]) * f;
 }
 
 // ---- CPU ray tracer (fitting only; mirrors trace() in the compute shader) ---
@@ -563,12 +578,12 @@ function traceCPU(M, seq, ch, px, py, dx, dy, dz) {
 
     if (mode & 2) {
       if (coatMode === 1) {
-        const nBeforeG = k ? IOR[1][k - 1] : 1;
-        const nCoat = Math.max(Math.sqrt(nBeforeG * IOR[1][k]), COAT_MIN_INDEX);
+        const nBeforeG = k ? IOR[M.GCH][k - 1] : 1;
+        const nCoat = Math.max(Math.sqrt(nBeforeG * IOR[M.GCH][k]), COAT_MIN_INDEX);
         const d1 = M.coatLambda0[k] / (4 * nCoat);
-        Rf = coatedReflectance(cosI, WAVELENGTHS_NM[ch], d1, n1, nCoat, n2);
+        Rf = coatedReflectance(cosI, M.CH.wl[ch], d1, n1, nCoat, n2);
       } else if (coatMode === COAT_MULTI) {
-        Rf = coatLUTReflectance(M.coatLUT, k, mode & 1, cosI, ch);
+        Rf = coatLUTReflectance(M.coatLUT, coatLutFloats(M.NCH), k, mode & 1, cosI, ch);
       }
       tau *= Rf;
       dx += 2 * cosI * nx; dy += 2 * cosI * ny; dz += 2 * cosI * nz;
@@ -657,7 +672,7 @@ function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0) {
     for (let a = 0; a < nx; a++) {
       for (let b = 0; b < ny; b++) {
         const u = xa + (a + 0.5) * sx, v = ya + (b + 0.5) * sy;
-        if (!isValid(traceCPU(M, seq, 1, u, v, dx, 0, dz))) continue;
+        if (!isValid(traceCPU(M, seq, M.GCH, u, v, dx, 0, dz))) continue;
         n++;
         u0 = Math.min(u0, u); u1 = Math.max(u1, u);
         v0 = Math.min(v0, v); v1 = Math.max(v1, v);
@@ -740,7 +755,7 @@ function brightnessScore(nodes, box) {
 // light, so a sun of angular radius r blurs it by the disk {J u r, |u| <= 1}. Returned in the
 // zone frame (light in the xz plane) as [ds/dtheta (2), ds/d(tangential angle) (2)], mm/rad.
 // The tangential column uses rotational symmetry: s(Rp, RL) = R s(p, L).
-const SUN_J_FLOATS = 12;   // per zone: 3 channels x 4
+// (per zone: M.SUN_J_FLOATS = 4 per channel)
 function sunJacobian(M, seq, c, px, py, theta) {
   const hp = 1e-3 * M.PUPIL_RADIUS, ht = 2e-4;
   const f = (x, y, th) => traceCPU(M, seq, c, x, y, Math.sin(th), 0, Math.cos(th));
@@ -807,7 +822,7 @@ function fitZone(M, g, m, tr) {
   let rMin = 1e9;
   for (let j = 0; j < MASK_N; j++) {
     for (let i = 0; i < MASK_N; i++) {
-      const r = traceCPU(M, seq, 1, u0 + (u1 - u0) * i / (MASK_N - 1), v0 + (v1 - v0) * j / (MASK_N - 1), dx, 0, dz);
+      const r = traceCPU(M, seq, M.GCH, u0 + (u1 - u0) * i / (MASK_N - 1), v0 + (v1 - v0) * j / (MASK_N - 1), dx, 0, dz);
       let value = MASK_RHO_CAP;
       if (r) {
         const s2 = r[0] * r[0] + r[1] * r[1];
@@ -825,7 +840,7 @@ function fitZone(M, g, m, tr) {
   // 3. Least-squares fits. Failed rays are skipped; escaped-but-near rays
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
   let greenSamples = 0;
-  for (let c = 0; c < 3; c++) {
+  for (let c = 0; c < M.NCH; c++) {
     const jCands = [];   // valid samples inside the iris, where the blur Jacobian is sampled
     const A = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_TERMS));
     const Y = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_OUTPUTS));
@@ -855,9 +870,9 @@ function fitZone(M, g, m, tr) {
         }
       }
     }
-    if (c === 1) greenSamples = count;
+    if (c === M.GCH) greenSamples = count;
     const J = robustSunJacobian(M, seq, c, jCands, theta);
-    M.coefs.set(J || [0, 0, 0, 0], M.sunJBase + zoneIdx * SUN_J_FLOATS + c * 4);
+    M.coefs.set(J || [0, 0, 0, 0], M.sunJBase + zoneIdx * M.SUN_J_FLOATS + c * 4);
 
     const ridge = 1e-6 * Math.max(count, 1);
     for (let d = 1; d <= FIT_DEGREES; d++) {
@@ -867,7 +882,7 @@ function fitZone(M, g, m, tr) {
       for (let i = 0; i < nd; i++) Ad[i][i] += ridge;
       solveLinearSystem(Ad, Yd, nd, POLY_OUTPUTS);
 
-      const base = ((zoneIdx * 3 + c) * FIT_DEGREES + (d - 1)) * FIT_STRIDE;
+      const base = ((zoneIdx * M.NCH + c) * FIT_DEGREES + (d - 1)) * FIT_STRIDE;
       for (let o = 0; o < POLY_OUTPUTS; o++) {
         for (let t = 0; t < nd; t++) M.coefs[base + o * POLY_TERMS + t] = Yd[t][o];
       }
@@ -988,7 +1003,7 @@ function makeSyntheticZone(M, g, n, tr, tracks) {
   M.zones.set([...box, 1, zS[5], 0, 0], iN * 8);
 
   // polynomial fits: terms extrapolated, log(tau) clamp copied
-  const per = 3 * FIT_DEGREES;
+  const per = M.NCH * FIT_DEGREES;
   for (let b = 0; b < per; b++) {
     const bS = (iS * per + b) * FIT_STRIDE, bN = (iN * per + b) * FIT_STRIDE, bP = (iP * per + b) * FIT_STRIDE;
     for (let k = 0; k < FIT_STRIDE; k++) {
@@ -996,8 +1011,8 @@ function makeSyntheticZone(M, g, n, tr, tracks) {
     }
   }
   // sun blur Jacobians copied
-  const jS = M.sunJBase + iS * SUN_J_FLOATS, jN = M.sunJBase + iN * SUN_J_FLOATS;
-  for (let k = 0; k < SUN_J_FLOATS; k++) M.coefs[jN + k] = M.coefs[jS + k];
+  const jS = M.sunJBase + iS * M.SUN_J_FLOATS, jN = M.sunJBase + iN * M.SUN_J_FLOATS;
+  for (let k = 0; k < M.SUN_J_FLOATS; k++) M.coefs[jN + k] = M.coefs[jS + k];
   // Outline mask: every node that is inside the ghost at zone `src` is closed at the fraction of the step where its ray
   // really leaves the ghost (bisection on the exact trace, the pupil box following the extrapolation above); the mask of
   // the new zone is set so that the interpolated mask reaches 1 exactly there. Nodes outside stay outside.
@@ -1008,7 +1023,7 @@ function makeSyntheticZone(M, g, n, tr, tracks) {
     const th = th0 + tr.dir * f * M.D_THETA, dx = Math.sin(th), dz = Math.cos(th);
     const u = zS[0] + f * (box[0] - zS[0]), u1 = zS[1] + f * (box[1] - zS[1]);
     const v = zS[2] + f * (box[2] - zS[2]), v1 = zS[3] + f * (box[3] - zS[3]);
-    const r = traceCPU(M, seq, 1, u + (u1 - u) * i / (MASK_N - 1), v + (v1 - v) * j / (MASK_N - 1), dx, 0, dz);
+    const r = traceCPU(M, seq, M.GCH, u + (u1 - u) * i / (MASK_N - 1), v + (v1 - v) * j / (MASK_N - 1), dx, 0, dz);
     return r ? Math.max(r[4], Math.hypot(r[0], r[1]) / roi) : MASK_RHO_CAP;
   };
   for (let j = 0; j < MASK_N; j++) {
@@ -1058,11 +1073,11 @@ async function fitGhostPolynomials(M, onProgress, opts = {}) {
   M.MAX_ZONE_ANGLE = dTheta * (nZ - 1);
 
   const nGZ = M.NUM_GHOSTS * nZ;
-  const fitFloats = nGZ * 3 * FIT_DEGREES * FIT_STRIDE;
+  const fitFloats = nGZ * M.NCH * FIT_DEGREES * FIT_STRIDE;
   M.zones = new Float32Array(nGZ * 8);
   M.maskBase = fitFloats;
   M.sunJBase = fitFloats + nGZ * MASK_N * MASK_N;
-  M.coefs = new Float32Array(M.sunJBase + nGZ * SUN_J_FLOATS);
+  M.coefs = new Float32Array(M.sunJBase + nGZ * M.SUN_J_FLOATS);
 
   for (let g = 0; g < M.NUM_GHOSTS; g++) {
     onProgress(g + 1, M.NUM_GHOSTS, 'ghost');
@@ -1107,9 +1122,9 @@ function subsetGhosts(M, keepFraction) {
   const kept = ranking.slice(0, count);
 
   const NZ = M.NUM_ZONES;
-  const fitPerGhost = NZ * 3 * FIT_DEGREES * FIT_STRIDE;
+  const fitPerGhost = NZ * M.NCH * FIT_DEGREES * FIT_STRIDE;
   const maskPerGhost = NZ * MASK_N * MASK_N;
-  const jPerGhost = NZ * SUN_J_FLOATS;
+  const jPerGhost = NZ * M.SUN_J_FLOATS;
   const zones = new Float32Array(count * NZ * 8);
   const coefs = new Float32Array(count * (fitPerGhost + maskPerGhost + jPerGhost));
   const maskBase = count * fitPerGhost;
@@ -1141,7 +1156,7 @@ function zoneFootprint(M, zone, deg) {
   if (cache.size[zone] >= 0) return [cache.size[zone], cache.sun[zone]];
 
   const N = FOOT_GRID, dq = 2 / (N - 1), c = M.coefs;
-  const base = ((zone * 3 + 1) * FIT_DEGREES + (deg - 1)) * FIT_STRIDE;
+  const base = ((zone * M.NCH + M.GCH) * FIT_DEGREES + (deg - 1)) * FIT_STRIDE;
   let sum = 0;
   if (M.zones[zone * 8 + 4]) {
     for (let j = 0; j < N; j++) {
@@ -1165,7 +1180,7 @@ function zoneFootprint(M, zone, deg) {
       }
     }
   }
-  const j = M.sunJBase + zone * SUN_J_FLOATS + 4;   // green blur Jacobian, mm per unit sun offset
+  const j = M.sunJBase + zone * M.SUN_J_FLOATS + 4 * M.GCH;   // green blur Jacobian, mm per unit sun offset
   cache.size[zone] = Math.sqrt(sum * dq * dq);
   cache.sun[zone] = Math.sqrt(Math.abs(c[j] * c[j + 3] - c[j + 1] * c[j + 2]));
   return [cache.size[zone], cache.sun[zone]];

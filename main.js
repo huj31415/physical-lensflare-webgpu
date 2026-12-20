@@ -8,7 +8,7 @@ const getVal = id => +$(id).value;
 const DEFAULT_LENS = 0;
 const MC_FOV_DEG = 70;            // Minecraft's default horizontal field of view
 const MAX_JITTER_PASSES = 16;
-const PARAM_BYTES = 128;          // 8 x vec4f
+const PARAM_BYTES = 144;          // 9 x vec4f
 const PARAM_STRIDE = 256;         // dynamic-offset alignment: one param block per Hullin pass
 const ACC_MAX_FRAMES = 1023;      // history window (running average, then exponential)
 const SUN_ANGULAR_RADIUS = 0.0047; // rad
@@ -232,14 +232,17 @@ const needsRefit = () => !isBusy && fullModel && fullModel.roi < fitRadiusMm() *
 function uploadModel(model) {
   [lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer].forEach(b => b && b.destroy());
 
-  // surfaces (2 vec4f each), then the multilayer coating table (coating mode 2; see optics.js)
-  const lensData = new Float32Array(model.NUM_SURFACES * 8 + (model.coatLUT ? model.coatLUT.length : 0));
-  if (model.coatLUT) lensData.set(model.coatLUT, model.NUM_SURFACES * 8);
+  // surfaces (3 vec4f each: geometry, the index of channels 0..3, [index of channel 4, coating lambda0, index of the
+  // middle channel, -]), then the multilayer coating table (coating mode 2; see optics.js)
+  const lensData = new Float32Array(model.NUM_SURFACES * 12 + (model.coatLUT ? model.coatLUT.length : 0));
+  if (model.coatLUT) lensData.set(model.coatLUT, model.NUM_SURFACES * 12);
   model.LENS.forEach((s, k) => {
+    const n = c => (c < model.NCH ? model.IOR[c][k] : 0);
     lensData.set([
       model.Z_POS[k], s[0], s[3], k === model.IRIS_IDX ? 1 : 0,
-      model.IOR[0][k], model.IOR[1][k], model.IOR[2][k], model.coatLambda0[k],
-    ], k * 8);
+      n(0), n(1), n(2), n(3),
+      n(4), model.coatLambda0[k], model.IOR[model.GCH][k], 0,
+    ], k * 12);
   });
   const stepData = new Uint32Array(model.NUM_GHOSTS * STEP_STRIDE);
   model.GHOST_STEPS.forEach((seq, g) => {
@@ -268,7 +271,7 @@ const nodesPerGrid = N => { let n = 0; for (let l = 1; l <= numLevels(N); l++) n
 function ensureVertBuffer(model = M) {
   if (!model || !device) return;
   const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
-  const bytesPerVertex = Math.max(1, model.NUM_GHOSTS) * 3 * VERT_VEC4 * 16;
+  const bytesPerVertex = Math.max(1, model.NUM_GHOSTS) * model.NCH * VERT_VEC4 * 16;
   const maxGrid = Math.max(8, Math.min(GRID_MAX, Math.floor(Math.sqrt(limit / bytesPerVertex)) - 1));
   const gridEl = $('grid');
   gridEl.max = maxGrid;
@@ -280,7 +283,7 @@ function ensureVertBuffer(model = M) {
   vertCapGrid = want;
   vertBuffer = device.createBuffer({ size: bytesPerVertex * (want + 1) ** 2, usage: GPUBufferUsage.STORAGE });
   if (nodeBuffer) nodeBuffer.destroy();
-  nodeBuffer = device.createBuffer({ size: Math.max(1, model.NUM_GHOSTS) * 3 * nodesPerGrid(want) * 32, usage: GPUBufferUsage.STORAGE });
+  nodeBuffer = device.createBuffer({ size: Math.max(1, model.NUM_GHOSTS) * model.NCH * nodesPerGrid(want) * 32, usage: GPUBufferUsage.STORAGE });
   rebuildBindGroups();
 }
 
@@ -321,7 +324,7 @@ function selectCoating(model) {
 // Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
 const zoneOptions = () => ({ auto: $('zauto').checked, maxDeg: getVal('zmax'), count: getVal('zcount') });
 function setFitControlsDisabled(disabled) {
-  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70'].forEach(id => { $(id).disabled = disabled; });
+  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70', 'ch5'].forEach(id => { $(id).disabled = disabled; });
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = disabled || $('zauto').checked; });
 }
 // Show the zone layout of the fitted model
@@ -334,7 +337,7 @@ async function loadLens(index) {
   isBusy = true;
   setFitControlsDisabled(true);
   try {
-    const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0);
+    const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0, $('ch5').checked ? 5 : 3);
     selectCoating(model);
     const label = lensLabel(pbrtDatStrings[index], index);
     await fitGhostPolynomials(model, (done, total, what) => {
@@ -394,7 +397,7 @@ function prepareFrame() {
       const need = perPx * (px / px2) * Math.max(0.01, v * Math.exp(-v)) ** (2 / 3);
       n = Math.min(cap, Math.max(MIN_GHOST_SAMPLES, Math.ceil(need / 64) * 64));
     }
-    workgroups += 3 * n / 64;
+    workgroups += M.NCH * n / 64;
     table[list.length + i] = workgroups;
   }
   if (list.length) device.queue.writeBuffer(ghostListBuffer, 0, table);
@@ -418,6 +421,7 @@ function packParams(method, jitterIdx, passes, frame, sunMode) {
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
     frame.accFrames, M.maskBase, sunMode, fixedPointScale(),
     TILE_LIST_CAP, M.sunJBase, PRIM_CAP, gScale,
+    M.NCH, 0, 0, 0,
   ]);
 }
 
@@ -500,21 +504,21 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
   if (n > 0) {
     if (isGrid(method)) {
       const grid = getVal('grid');
-      const numTris = n * 3 * grid * grid * 2;
+      const numTris = n * M.NCH * grid * grid * 2;
       for (let k = 0; k < passes; k++) {
-        dispatch(gvPipeline, n * 3 * (grid + 1) ** 2, k);
+        dispatch(gvPipeline, n * M.NCH * (grid + 1) ** 2, k);
         if (useHw && hwPipeline) {
           const pass = encoder.beginRenderPass({
             colorAttachments: [{ view: dummyView, loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
           });
           pass.setPipeline(hwPipeline);
           pass.setBindGroup(0, hwBindGroups[bufIdx], [k * PARAM_STRIDE]);
-          pass.draw(n * 3 * grid * grid * 2 * 3);
+          pass.draw(n * M.NCH * grid * grid * 2 * 3);
           pass.end();
         } else {
           // Single-pass sun blur: energy pyramid for the level-of-detail splats
           if (singlePass) {
-            dispatchGroups(pyramidPipeline, n * 3, 1, k, binBindGroups);   // one workgroup per grid: all levels, then the cell flags
+            dispatchGroups(pyramidPipeline, n * M.NCH, 1, k, binBindGroups);   // one workgroup per grid: all levels, then the cell flags
           }
           // Gather: build records and count per tile -> prefix sum -> fill -> one workgroup per tile
           encoder.clearBuffer(tileCountBuffer);
@@ -661,7 +665,7 @@ function tryRefitCoating() {
 showCustomCoating();
 // The zone layout is baked into the fit too: any change refits
 // The lens scale is baked into the fit too
-$('fov70').onchange = () => { if (!isBusy) loadLens(lensIndex); };
+$('fov70').onchange = $('ch5').onchange = () => { if (!isBusy) loadLens(lensIndex); };
 $('zauto').onchange = () => {
   if (isBusy) return;
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = $('zauto').checked; });

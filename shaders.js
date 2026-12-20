@@ -42,8 +42,34 @@ struct Params {
   f: vec4f,
   g: vec4f,
   h: vec4f,
+  i: vec4f,
 }
 @group(0) @binding(0) var<uniform> P: Params;
+
+// Spectral channels (optics.js CHANNEL_SETS): P.i.x = 3 (R, G, B) or 5. A channel is traced on its own and its
+// energy is added to the R, G and B accumulators with the weights below, so everything after the splat or the
+// gather (resolve, history, display) is RGB.
+const CH_RGB5 = array<vec3f, 5>(${CHANNEL_SETS[5].rgb.map(c => `vec3f(${c.map(wgslFloat).join(', ')})`).join(', ')});
+const CH_WL5 = array<f32, 5>(${CHANNEL_SETS[5].wl.map(wgslFloat).join(', ')});
+const CH_WL3 = array<f32, 3>(${CHANNEL_SETS[3].wl.map(wgslFloat).join(', ')});
+
+fn numChannels() -> u32 {
+  return u32(P.i.x);
+}
+
+fn chanWeight(c: u32) -> vec3f {
+  if (u32(P.i.x) == 3u) {
+    return vec3f(f32(c == 0u), f32(c == 1u), f32(c == 2u));
+  }
+  return CH_RGB5[c];
+}
+
+fn chanLambda(c: u32) -> f32 {
+  if (u32(P.i.x) == 3u) {
+    return CH_WL3[c];
+  }
+  return CH_WL5[c];
+}
 
 // PCG hash and [0,1) random float
 fn pcg(v: u32) -> u32 {
@@ -109,6 +135,20 @@ fn splat(i: u32, v: u32) {
     atomicMax(&acc[i], 0xFFFFFFFFu);
   }
 }
+
+// Fixed-point energy v (already scaled) of a spectral channel into the RGB accumulators of a pixel
+fn splatChan(pixel: u32, channel: u32, v: f32) {
+  let w = chanWeight(channel);
+  if (w.x > 0.0) {
+    splat(pixel * 3u, u32(min(v * w.x + 0.5, 4.2e9)));
+  }
+  if (w.y > 0.0) {
+    splat(pixel * 3u + 1u, u32(min(v * w.y + 0.5, 4.2e9)));
+  }
+  if (w.z > 0.0) {
+    splat(pixel * 3u + 2u, u32(min(v * w.z + 0.5, 4.2e9)));
+  }
+}
 `;
 
 // ---------------------------------------------------------------------------
@@ -131,7 +171,7 @@ function evalZoneWgsl() {
     for (let i = 2; i < 6; i++) L.push(`  let ${n}${i} = 2.0 * ${v} * ${n}${i - 1} - ${n}${i - 2};`);
   }
   L.push('  let dg = clamp(deg, 1u, 5u);');
-  L.push('  let base = ((zoneIdx * 3u + channel) * 5u + (dg - 1u)) * FIT_STRIDE;');
+  L.push('  let base = ((zoneIdx * u32(P.i.x) + channel) * 5u + (dg - 1u)) * FIT_STRIDE;');
   for (let o = 0; o < 5; o++) L.push(`  var o${o} = 0.0;`);
   let n = 0;
   for (let D = 0; D <= 5; D++) {
@@ -159,7 +199,7 @@ const FIT_STRIDE = ${FIT_STRIDE}u;
 const MASK_N = ${MASK_N}u;
 const VERT_VEC4 = ${VERT_VEC4}u;
 
-@group(0) @binding(1) var<storage, read> lens: array<vec4f>;       // 2 vec4f per surface: [z, radius, aperture, isIris], [nR, nG, nB, coatLambda0]; then the coating table (below)
+@group(0) @binding(1) var<storage, read> lens: array<vec4f>;       // 3 vec4f per surface: [z, radius, aperture, isIris], [n of channels 0..3], [n of channel 4, coatLambda0, n of the middle channel, -]; then the coating table (below)
 @group(0) @binding(2) var<storage, read> steps: array<u32>;        // STEP_STRIDE u32 per ghost: [count, packed steps...]
 @group(0) @binding(3) var<storage, read> zones: array<vec4f>;      // 2 vec4f per zone: [xmin,xmax,ymin,ymax], [valid, rMin, 0, 0]
 @group(0) @binding(4) var<storage, read> coefs: array<f32>;        // polynomial fits, then rho masks (offset P.g.y)
@@ -169,7 +209,7 @@ const VERT_VEC4 = ${VERT_VEC4}u;
 @group(0) @binding(8) var<storage, read> ghostList: array<u32>;         // indices of the ghosts that are not culled
 
 // Workgroup copies of data every thread needs
-var<workgroup> sLens: array<vec4f, 64>;
+var<workgroup> sLens: array<vec4f, 96>;   // 3 vec4f x MAX_SURFACES
 var<workgroup> sSteps: array<u32, ${STEP_STRIDE}>;
 
 struct TraceResult {
@@ -181,9 +221,18 @@ struct TraceResult {
 }
 
 fn loadSharedLens(li: u32) {
-  if (li < 64u && li < u32(P.f.x) * 2u) {
+  let n = u32(P.f.x) * 3u;
+  if (li < n) {
     sLens[li] = lens[li];
   }
+  if (li + 64u < n) {
+    sLens[li + 64u] = lens[li + 64u];
+  }
+}
+
+// index of channel c from the two parts a (channels 0..3) and b (channel 4) of a surface's index record
+fn iorOf(a: vec4f, b: f32, c: u32) -> f32 {
+  return select(a[min(c, 3u)], b, c >= 4u);
 }
 
 // Single-layer thin-film reflectance (Hullin 2011 supplement)
@@ -217,19 +266,20 @@ fn coatedReflectance(cos0: f32, lambdaNm: f32, d1: f32, n0: f32, n1: f32, n2: f3
 }
 
 // Multilayer coating (coating mode 2): reflectance table baked by the transfer matrix method (optics.js), stored in
-// the lens buffer after the surfaces: per (surface, side) a header vec4f [ccR, ccG, ccB, -] and COAT_LUT_N vec4f
-// [R, G, B, -] sampled uniformly in w = sqrt((cos^2 - cc^2) / (1 - cc^2)), cc = cosine of the critical angle (see buildCoatingLUT).
+// the lens buffer after the surfaces: per (surface, side) a header and COAT_LUT_N entries of (nch + 3) / 4 vec4f each
+// (the value of channel c is component c & 3 of vec4f c >> 2; the header holds the critical cosines), sampled uniformly in w = sqrt((cos^2 - cc^2) / (1 - cc^2)), cc = cosine of the critical angle (see buildCoatingLUT).
 // side 0: the light arrives from the side of surface k - 1, side 1: from the other side.
 fn coatLUT(elemIdx: u32, side: u32, cosI: f32, channel: u32) -> f32 {
-  let base0 = u32(P.f.x) * 2u + (elemIdx * 2u + side) * (COAT_LUT_N + 1u);
-  let cc = lens[base0][channel];                // cosine of the critical angle (0 if none)
+  let fv = (u32(P.i.x) + 3u) / 4u;              // vec4f per table entry
+  let base0 = u32(P.f.x) * 3u + (elemIdx * 2u + side) * (COAT_LUT_N + 1u) * fv + (channel >> 2u);
+  let cc = lens[base0][channel & 3u];           // cosine of the critical angle (0 if none)
   if (cosI <= cc) {
     return 1.0;                                 // total internal reflection
   }
   let w = sqrt(max(cosI * cosI - cc * cc, 0.0) / (1.0 - cc * cc));
   let x = min(w, 1.0) * f32(COAT_LUT_N - 1u);
   let i = min(u32(x), COAT_LUT_N - 2u);
-  return mix(lens[base0 + 1u + i][channel], lens[base0 + 2u + i][channel], x - f32(i));
+  return mix(lens[base0 + (1u + i) * fv][channel & 3u], lens[base0 + (2u + i) * fv][channel & 3u], x - f32(i));
 }
 
 // Exact sequential trace through one ghost's reflect/refract sequence.
@@ -253,8 +303,7 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
   }
   let thinFilm = P.f.w > 0.5;       // coating modes 1 and 2 are lossless in transmission
   let multiLayer = P.f.w > 1.5;
-  // Wavelengths (channel 0 = R 620nm, 1 = G 530nm, 2 = B 470nm)
-  let lambdaNm = select(select(530.0, 470.0, channel == 2u), 620.0, channel == 0u);
+  let lambdaNm = chanLambda(channel);
 
   for (var i = 1u; i <= stepCount; i++) {
     var packed = 0u;
@@ -266,8 +315,9 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
     let elemIdx = packed & 255u;
     let mode = packed >> 8u; // bit 0: reverse direction, bit 1: reflect (1) vs refract (0)
 
-    let elemGeo = sLens[elemIdx * 2u];
-    let elemIOR = sLens[elemIdx * 2u + 1u];
+    let elemGeo = sLens[elemIdx * 3u];
+    let elemIOR = sLens[elemIdx * 3u + 1u];
+    let elemX = sLens[elemIdx * 3u + 2u];
 
     // Flat aperture stop
     if (elemGeo.w > 0.5) {
@@ -302,11 +352,11 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
     var nBefore = 1.0;
     var nBeforeG = 1.0;
     if (elemIdx > 0u) {
-      let prevIOR = sLens[(elemIdx - 1u) * 2u + 1u];
-      nBefore = prevIOR[channel];
-      nBeforeG = prevIOR.y;
+      let prevX = sLens[(elemIdx - 1u) * 3u + 2u];
+      nBefore = iorOf(sLens[(elemIdx - 1u) * 3u + 1u], prevX.x, channel);
+      nBeforeG = prevX.z;
     }
-    let nAfter = elemIOR[channel];
+    let nAfter = iorOf(elemIOR, elemX.x, channel);
     var n1 = nBefore;
     var n2 = nAfter;
     if ((mode & 1u) == 1u) {
@@ -333,8 +383,8 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
       if (multiLayer) {
         refl = coatLUT(elemIdx, mode & 1u, cosI, channel);
       } else if (thinFilm) {
-        let nCoat = max(sqrt(nBeforeG * elemIOR.y), COAT_MIN_INDEX);
-        let d1 = elemIOR.w / (4.0 * nCoat);
+        let nCoat = max(sqrt(nBeforeG * elemX.z), COAT_MIN_INDEX);
+        let d1 = elemX.y / (4.0 * nCoat);
         refl = coatedReflectance(cosI, lambdaNm, d1, n1, nCoat, n2);
       }
       tau *= refl;
@@ -478,17 +528,18 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
   let numGhosts = u32(P.d.z);
   let idx = gid.y * nw.x * 64u + gid.x;
 
-  if (idx >= vertsPerGrid * numGhosts * 3u) {
+  let nch = numChannels();
+  if (idx >= vertsPerGrid * numGhosts * nch) {
     return;
   }
 
   let vIdx = idx % vertsPerGrid;
   let rem = idx / vertsPerGrid;
-  let channel = rem % 3u;
-  let ghostSlot = rem / 3u;
+  let channel = rem % nch;
+  let ghostSlot = rem / nch;
   let ghostIdx = ghostList[ghostSlot];
 
-  let outBase = ((ghostSlot * 3u + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
+  let outBase = ((ghostSlot * nch + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
   verts[outBase + 1u] = vec4f(0.0); // invalid unless traced below
 
   let singlePass = P.g.z > 0.5;
@@ -525,9 +576,10 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
     // J = d(sensor)/d(light direction) at a fixed iris point, fitted per zone (optics.js).
     // u is taken along (e_theta, e_phi), which is fine as the sun disk is isotropic.
     let jb = u32(P.h.y) + channel * 4u;
+    let jz = 4u * nch;   // floats per zone
     let J = mix(
-      vec4f(coefs[jb + zi.i0 * 12u], coefs[jb + zi.i0 * 12u + 1u], coefs[jb + zi.i0 * 12u + 2u], coefs[jb + zi.i0 * 12u + 3u]),
-      vec4f(coefs[jb + zi.i1 * 12u], coefs[jb + zi.i1 * 12u + 1u], coefs[jb + zi.i1 * 12u + 2u], coefs[jb + zi.i1 * 12u + 3u]),
+      vec4f(coefs[jb + zi.i0 * jz], coefs[jb + zi.i0 * jz + 1u], coefs[jb + zi.i0 * jz + 2u], coefs[jb + zi.i0 * jz + 3u]),
+      vec4f(coefs[jb + zi.i1 * jz], coefs[jb + zi.i1 * jz + 1u], coefs[jb + zi.i1 * jz + 2u], coefs[jb + zi.i1 * jz + 3u]),
       zi.frac) * P.a.w;
     verts[outBase + 2u] = vec4f(rotv(J.xy, zi.cosPhi, zi.sinPhi), rotv(J.zw, zi.cosPhi, zi.sinPhi));
     verts[outBase + 3u] = vec4f(0.0);
@@ -587,6 +639,7 @@ const TILE = ${GATHER_TILE}u;
 const GATHER_BATCH = 64u;
 const TRI_VEC4 = 12u;
 const SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
+const MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 const SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
 const SPLAT_RIM = ${SPLAT_RIM};     // splat soft-rim width, in point spacings (along the blur's minor axis)
 
@@ -1015,7 +1068,7 @@ fn buildTri(triId: u32) -> Tri {
   let r1 = triId / 2u;
   let cellIdx = r1 % (gridN * gridN);
   let r2 = r1 / (gridN * gridN);
-  let channel = r2 % 3u;
+  let channel = r2 % numChannels();
 
   let ci = cellIdx % gridN;
   let cj = cellIdx / gridN;
@@ -1078,13 +1131,56 @@ fn buildTri(triId: u32) -> Tri {
   let W = P.c.z;
   let H = P.c.w;
   let K = P.d.x;
-  let q0 = toPixel(a0.xy);
-  let q1 = toPixel(a1.xy);
-  let q2 = toPixel(a2.xy);
-  let det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
-  let triArea = abs(det) * 0.5;
+  var q0 = toPixel(a0.xy);
+  var q1 = toPixel(a1.xy);
+  var q2 = toPixel(a2.xy);
+  var det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
+  var triArea = abs(det) * 0.5;
   if (triArea >= 1.0) {
     tauV = smoothTau(base, vertsPerSide, gridN, ci, cj, triIdx, array<vec2f, 3>(q0, q1, q2), triArea, tauV);
+  }
+  // A sliver (the mesh folds over along the ghost's caustic: the triangles there are long and have no area, down
+  // to exactly none) holds its energy in almost no area. Its density E / area then is huge and the planes divided
+  // by det blow up, so a pixel centre that happens to fall inside, or the translated triangle of the sun blur
+  // evaluated in float, gives a spike a thousand times brighter than the ghost. Give it a minimum thickness:
+  // the vertex opposite its longest edge moves away from that edge, the energy stays.
+  {
+    let d01 = dot(q1 - q0, q1 - q0);
+    let d12 = dot(q2 - q1, q2 - q1);
+    let d20 = dot(q0 - q2, q0 - q2);
+    let dm = max(d01, max(d12, d20));
+    if (dm >= 9.0 && 4.0 * triArea * triArea < MIN_THICKNESS * MIN_THICKNESS * dm) {
+      var pa = q0;
+      var pb = q1;
+      var pc = q2;
+      var apexIdx = 2u;   // the vertex opposite the longest edge
+      if (dm == d12) {
+        pa = q1;
+        pb = q2;
+        pc = q0;
+        apexIdx = 0u;
+      } else if (dm == d20) {
+        pa = q2;
+        pb = q0;
+        pc = q1;
+        apexIdx = 1u;
+      }
+      let dir = (pb - pa) / sqrt(dm);
+      var nrm = vec2f(-dir.y, dir.x);
+      if (dot(pc - pa, nrm) < 0.0) {
+        nrm = -nrm;
+      }
+      let apex = pa + dir * dot(pc - pa, dir) + nrm * MIN_THICKNESS;
+      if (apexIdx == 0u) {
+        q0 = apex;
+      } else if (apexIdx == 1u) {
+        q1 = apex;
+      } else {
+        q2 = apex;
+      }
+      det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
+      triArea = abs(det) * 0.5;
+    }
   }
   let bbMin = min(q0, min(q1, q2));
   let bbMax = max(q0, max(q1, q2));
@@ -1276,7 +1372,7 @@ fn pyramid(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u
            @builtin(local_invocation_index) li: u32) {
   let N = u32(P.b.y);
   let gs = wid.y * nw.x + wid.x;
-  if (gs >= u32(P.d.z) * 3u) {
+  if (gs >= u32(P.d.z) * numChannels()) {
     return;
   }
   for (var l = 1u; l <= numLevels(N); l++) {
@@ -1369,7 +1465,7 @@ fn tileOverlaps(t: OverlapTest, tx: i32, ty: i32) -> bool {
 // Number of triangles in all grids
 fn numTris() -> u32 {
   let gridN = u32(P.b.y);
-  return gridN * gridN * 2u * u32(P.d.z) * 3u;
+  return gridN * gridN * 2u * u32(P.d.z) * numChannels();
 }
 
 // ---- Entry: build each primitive record once, append it to the compact list and count its tiles ----
@@ -1915,6 +2011,20 @@ fn planeAdd(i: u32, v: f32) {
   }
 }
 
+// a spectral channel's tile plane (value, d/dx, d/dy) into the R, G and B planes
+fn planeAddRGB(w: vec3f, tp: vec4f) {
+  for (var c = 0u; c < 3u; c++) {
+    let wc = select(select(w.z, w.y, c == 1u), w.x, c == 0u);
+    if (wc != 0.0) {
+      planeAdd(c * 3u, tp.y * wc);
+      if (tp.z != 0.0 || tp.w != 0.0) {
+        planeAdd(c * 3u + 1u, tp.z * wc);
+        planeAdd(c * 3u + 2u, tp.w * wc);
+      }
+    }
+  }
+}
+
 // Element t of this thread's share of the batch starting at list position b (zero past the end)
 fn fetchRec(b: u32, end: u32, recLen: u32, li: u32, t: u32) -> vec4f {
   let n = min(GATHER_BATCH, end - min(b, end));
@@ -1995,12 +2105,7 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
       let tp = tilePlane(li * TRI_VEC4, tileLo + vec2f(0.5), tileHi - vec2f(0.5));
       var perPixel = true;
       if (tp.x >= 0.0) {
-        let ch = u32(tp.x) * 3u;
-        planeAdd(ch, tp.y);
-        if (tp.z != 0.0 || tp.w != 0.0) {
-          planeAdd(ch + 1u, tp.z);
-          planeAdd(ch + 2u, tp.w);
-        }
+        planeAddRGB(chanWeight(u32(tp.x)), tp);
         perPixel = false;
       } else if (P.g.z > 0.5) {
         let smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
@@ -2113,9 +2218,9 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
         if (q.x < bb.x || q.y < bb.y || q.x > bb.z || q.y > bb.w) {
           continue;
         }
-        // channel as a mask (a dynamic index into a vec3 goes through memory)
-        let ch = sTri[k * TRI_VEC4 + 2u].z;
-        let v = shadeTri(k, q) * vec3f(f32(ch < 0.5), f32(ch > 0.5 && ch < 1.5), f32(ch > 1.5));
+        // the spectral channel's colour weights (a dynamic index into a vec3 goes through memory)
+        let ch = u32(sTri[k * TRI_VEC4 + 2u].z + 0.5);
+        let v = shadeTri(k, q) * chanWeight(ch);
         if (isLat) {
           lat += v;
         } else {
@@ -2174,7 +2279,7 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
 }
 
 // ---- Entry: quasi-Monte Carlo ray splatting (exact trace or polynomial) ------
-// Every ghost owns 3 x N workgroup-aligned sample blocks (one per colour channel; N, a multiple of 64,
+// Every ghost owns nch x N workgroup-aligned sample blocks (one per spectral channel; N, a multiple of 64,
 // depends on the ghost: see the sample budget in main.js). ghostList holds the ghost indices, then (from
 // index numGhosts on) the cumulative end of each ghost's blocks, in workgroups. All threads of a workgroup
 // share one (ghost, channel) pair and can share the ghost's step list in workgroup memory.
@@ -2209,7 +2314,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
   }
 
   let wgStart = select(0u, ghostList[numGhosts + wgSlot - 1u], wgSlot > 0u);
-  let numSamples = (ghostList[numGhosts + wgSlot] - wgStart) * 64u / 3u;   // samples per channel of this ghost
+  let numSamples = (ghostList[numGhosts + wgSlot] - wgStart) * 64u / numChannels();   // samples per channel of this ghost
   let local = (wgIdx - wgStart) * 64u + li;
 
   let sampleIdx = local % numSamples;
@@ -2276,7 +2381,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
     return;
   }
 
-  splat(u32((iy * W + ix) * 3) + channel, u32(min(energy * P.g.w + 0.5, 4.2e9)));
+  splatChan(u32(iy * W + ix), channel, energy * P.g.w);
 }
 
 // ---- Entry: fold this frame's fixed-point buffer into the float history -------
@@ -2304,6 +2409,7 @@ const HW_SOURCE = `
 ${WGSL_COMMON}
 
 const VERT_VEC4 = ${VERT_VEC4}u;
+const MIN_THICKNESS = 1.0;   // sliver thickness, pixels (see buildTri)
 
 @group(0) @binding(1) var<storage, read> verts: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> acc: array<atomic<u32>>;
@@ -2338,8 +2444,9 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   let r1 = triId / 2u;
   let cellIdx = r1 % (gridN * gridN);
   let r2 = r1 / (gridN * gridN);
-  let channel = r2 % 3u;
-  let ghostSlot = r2 / 3u;
+  let nch = numChannels();
+  let channel = r2 % nch;
+  let ghostSlot = r2 / nch;
 
   let ci = cellIdx % gridN;
   let cj = cellIdx / gridN;
@@ -2351,7 +2458,7 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
     ic = (cj + 1u) * vertsPerSide + ci;
   }
 
-  let base = (ghostSlot * 3u + channel) * vertsPerGrid;
+  let base = (ghostSlot * nch + channel) * vertsPerGrid;
   let a0 = verts[(base + ia) * VERT_VEC4];
   let b0 = verts[(base + ia) * VERT_VEC4 + 1u];
   let a1 = verts[(base + ib) * VERT_VEC4];
@@ -2370,8 +2477,12 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   let q2 = vec2f(W * 0.5 - a2.x * K, H * 0.5 + a2.y * K);
 
   let det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
-  let triArea = abs(det) * 0.5;
-  if (triArea < 1.0e-6) {
+  var triArea = abs(det) * 0.5;
+  let d01 = dot(q1 - q0, q1 - q0);
+  let d12 = dot(q2 - q1, q2 - q1);
+  let d20 = dot(q0 - q2, q0 - q2);
+  let dm = max(d01, max(d12, d20));
+  if (dm < 1.0e-8) {
     return out;
   }
   let bbMin = min(q0, min(q1, q2));
@@ -2383,13 +2494,31 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   // Sub-pixel triangles would often miss every pixel centre. Grow them (about the
   // centroid) to ~1 pixel of area and keep the energy density E / area, which keeps the
   // expected energy per pixel unbiased.
-  let centroid = (q0 + q1 + q2) / 3.0;
-  var scale = 1.0;
-  if (triArea < 1.0) {
-    scale = min(inverseSqrt(triArea), 1000.0);
-  }
-
   var qs = array<vec2f, 3>(q0, q1, q2);
+  var scale = 1.0;
+  if (dm >= 9.0 && 4.0 * triArea * triArea < MIN_THICKNESS * MIN_THICKNESS * dm) {
+    // a sliver (long, hardly any area: the fold of the mesh) grown to a minimum thickness instead, like the
+    // gather rasterizer does: the vertex opposite its longest edge moves away from that edge
+    var apexIdx = 2u;
+    if (dm == d12) {
+      apexIdx = 0u;
+    } else if (dm == d20) {
+      apexIdx = 1u;
+    }
+    let pa = qs[(apexIdx + 1u) % 3u];
+    let pb = qs[(apexIdx + 2u) % 3u];
+    let pc = qs[apexIdx];
+    let dir = (pb - pa) / sqrt(dm);
+    var nrm = vec2f(-dir.y, dir.x);
+    if (dot(pc - pa, nrm) < 0.0) {
+      nrm = -nrm;
+    }
+    qs[apexIdx] = pa + dir * dot(pc - pa, dir) + nrm * MIN_THICKNESS;
+    triArea = 0.5 * sqrt(dm) * MIN_THICKNESS;
+  } else if (triArea < 1.0) {
+    scale = min(inverseSqrt(max(triArea, 1.0e-6)), 1000.0);
+  }
+  let centroid = (qs[0] + qs[1] + qs[2]) / 3.0;
   var aps = array<vec2f, 3>(a0.zw, a1.zw, a2.zw);
   var rhos = array<f32, 3>(b0.x, b1.x, b2.x);
   var taus = array<f32, 3>(b0.y, b1.y, b2.y);
@@ -2412,7 +2541,7 @@ fn hwFs(in: HwVertex) -> @location(0) vec4f {
   let Wi = u32(P.c.z);
   let ix = u32(in.pos.x);
   let iy = u32(in.pos.y);
-  splat((iy * Wi + ix) * 3u + in.chan, u32(in.tau * in.gain + 0.5));
+  splatChan(iy * Wi + ix, in.chan, in.tau * in.gain);
   return vec4f(0.0);
 }
 `;
@@ -2494,35 +2623,35 @@ fn up${n}(p: vec2f) -> vec3f {
 `).join('')}
 
 // Sky is black; only the sun disk is drawn
-// fn scene(dir: vec3f) -> vec3f {
-//   var col = vec3f(0.0);
-//   if (dir.y >= 0.0 && dot(dir, U[3].xyz) > U[3].w) {
-//     col = vec3f(60.0, 55.0, 45.0);
-//   }
-//   return col;
-// }
-// Procedural sky + sun + fogged checkerboard ground plane
 fn scene(dir: vec3f) -> vec3f {
-  let sunDir = U[3].xyz;
-  let cosSun = dot(dir, sunDir);
   var col = vec3f(0.0);
-
-  if (dir.y >= 0.0) {
-    // Sky gradient + solar glow + sun disk
-    col = mix(vec3f(0.62, 0.74, 0.95), vec3f(0.14, 0.30, 0.68), sqrt(dir.y)) + vec3f(1.0, 0.8, 0.5) * pow(max(cosSun, 0.0), 64.0) * 0.3;
-    if (cosSun > U[3].w) {
-      col = vec3f(60.0, 55.0, 45.0);
-    }
-  } else {
-    // Intersect ground plane at y = 0
-    let t = -U[6].y / dir.y;
-    let hitXZ = U[6].xz + dir.xz * t;
-    let checker = f32((i32(floor(hitXZ.x)) + i32(floor(hitXZ.y))) & 1);
-    col = mix(vec3f(0.22, 0.25, 0.19), vec3f(0.36, 0.40, 0.30), checker);
-    col = mix(vec3f(0.70, 0.78, 0.90), col, exp(-t * 0.02)); // Distance fog
+  if (dir.y >= 0.0 && dot(dir, U[3].xyz) > U[3].w) {
+    col = vec3f(60.0, 55.0, 45.0);
   }
   return col;
 }
+// Procedural sky + sun + fogged checkerboard ground plane
+// fn scene(dir: vec3f) -> vec3f {
+//   let sunDir = U[3].xyz;
+//   let cosSun = dot(dir, sunDir);
+//   var col = vec3f(0.0);
+
+//   if (dir.y >= 0.0) {
+//     // Sky gradient + solar glow + sun disk
+//     col = mix(vec3f(0.62, 0.74, 0.95), vec3f(0.14, 0.30, 0.68), sqrt(dir.y)) + vec3f(1.0, 0.8, 0.5) * pow(max(cosSun, 0.0), 64.0) * 0.3;
+//     if (cosSun > U[3].w) {
+//       col = vec3f(60.0, 55.0, 45.0);
+//     }
+//   } else {
+//     // Intersect ground plane at y = 0
+//     let t = -U[6].y / dir.y;
+//     let hitXZ = U[6].xz + dir.xz * t;
+//     let checker = f32((i32(floor(hitXZ.x)) + i32(floor(hitXZ.y))) & 1);
+//     col = mix(vec3f(0.22, 0.25, 0.19), vec3f(0.36, 0.40, 0.30), checker);
+//     col = mix(vec3f(0.70, 0.78, 0.90), col, exp(-t * 0.02)); // Distance fog
+//   }
+//   return col;
+// }
 
 @fragment
 fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
