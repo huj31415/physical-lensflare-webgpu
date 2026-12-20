@@ -140,6 +140,59 @@
     .hidden {
       display: none
     }
+
+    /* progress popup while a lens is fitted */
+    #fitPopup {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, .35);
+      z-index: 10
+    }
+
+    #fitPopup.show {
+      display: flex
+    }
+
+    #fitCard {
+      width: min(380px, 86vw);
+      padding: 16px 18px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, .35)
+    }
+
+    #fitTitle {
+      font-weight: 600;
+      margin-bottom: 10px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap
+    }
+
+    #fitBar {
+      height: 8px;
+      border-radius: 4px;
+      background: var(--line);
+      overflow: hidden
+    }
+
+    #fitFill {
+      height: 100%;
+      width: 0;
+      background: var(--acc)
+    }
+
+    #fitText {
+      margin-top: 8px;
+      font-size: 12px;
+      opacity: .8;
+      display: flex;
+      justify-content: space-between
+    }
   </style>
 </head>
 
@@ -148,23 +201,22 @@
   <div id="ui">
     <b id="title">Lens flare ghost lab</b><br>
     <div id="settings">
-      <small>Drag to look, WASD to move. The sun is a directional source; ghosts are
-        scattered from the entrance pupil.</small>
+      <small>Drag to look, WASD to move</small>
       <label>Method<select id="method">
           <option value="1">Polynomial (zoned, fitted)</option>
           <option value="0">Ray traced (ground truth)</option>
           <option value="2">Sparse ray grid, traced (Hullin 2011)</option>
-          <option value="3">Sparse ray grid, polynomial vertices</option>
+          <option value="3" selected>Sparse ray grid, polynomial vertices</option>
         </select></label>
       <label>Lens<select id="lensSel"></select></label>
-      <label>Load lens file (.fx)<input type="file" id="lensFile" accept=".fx,.txt,.dat"></label>
+      <label>Load lens file (.fx, .txt, .dat)<input type="file" id="lensFile" accept=".fx,.txt,.dat"></label>
       <label>View<select id="view">
           <option value="0">Selected method</option>
           <option value="1">Ground truth</option>
           <option value="2">Difference (red: method brighter)</option>
         </select></label>
       <label>Grid rasterizer<select id="raster">
-          <option value="0" selected>Compute (tile-binned gather)</option>
+          <option value="0" selected>Compute (can be forced by options below)</option>
           <option value="1">Hardware</option>
         </select></label>
       <label>Grid sun disk<select id="sunmode">
@@ -180,7 +232,9 @@
           <option value="8">8</option>
           <option value="10" selected>10</option>
         </select></label>
-      <label title="The flare is accumulated at a fraction of the image resolution (ghosts are smooth) and reconstructed when displayed. Cheaper by about the square of the divisor.">Ghost buffer resolution<select id="gres">
+      <label
+        title="The flare is accumulated at a fraction of the image resolution (ghosts are smooth) and reconstructed when displayed. Cheaper by about the square of the divisor.">Ghost
+        buffer resolution<select id="gres">
           <option value="1">Full</option>
           <option value="2" selected>1/2</option>
           <option value="3">1/3</option>
@@ -196,46 +250,75 @@
           <option value="4" selected>Bicubic (B-spline, smoothing)</option>
         </select></label>
       <div class="row">
-        <label title="Polynomial method: give each ghost a number of samples in proportion to the pixels it covers instead of a fixed number"><input type="checkbox" id="adapt" checked> Sample budget by ghost size</label>
+        <label
+          title="Polynomial method: give each ghost a number of samples in proportion to the pixels it covers instead of a fixed number">
+          <input type="checkbox" id="adapt" checked> Sample budget by ghost size
+        </label>
       </div>
       <div class="row">
         <label><input type="checkbox" id="dn" checked> Denoise</label>
         <label><input type="checkbox" id="fx"> Fixed seed</label>
+        <label title="Whether to render a sky and ground"><input type="checkbox" id="scene" checked> Scene</label>
       </div>
       <div class="row">
         <label><input type="checkbox" id="acc" checked> Accumulate</label>
       </div>
       <div class="row">
-        <label title="Trace five wavelengths instead of three: 620, 570, 530, 497 and 470 nm, evenly spaced in the displacement of the colour images (the index of refraction is linear in 1/lambda^2), so a dispersed ghost shows five evenly spaced colours instead of three. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 of the polynomial fit and of the trace, splat or grid passes. Changing it refits."><input type="checkbox" id="ch5"> 5 wavelengths (instead of R, G, B)</label>
+        <label
+          title="Trace five wavelengths (620, 570, 530, 497, 470 nm) instead of rgb. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 frame time. Will refit when changed"><input
+            type="checkbox" id="ch5"> 5 wavelengths (instead of R, G, B)</label>
       </div>
       <div class="row">
-        <label title="Scale the lens (radii, thicknesses, apertures) to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm), Minecraft's default. Ghost shapes and the f-number stay the same; the sensor sees a wider angle. Changing it refits."><input type="checkbox" id="fov70"> Scale lens to 70° horizontal FOV (25.7 mm)</label>
+        <label
+          title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Will refit when changed"><input
+            type="checkbox" id="fov70" checked> Scale lens to 70° horizontal FOV (25.7 mm)</label>
       </div>
-      <label title="Lens coating. Multilayer stacks use the transfer matrix method (thin-film interference of every layer, both polarisations, spectrally averaged per colour channel), baked into a reflectance table; changing it refits.">Coating<select id="coat">
+      <label
+        title="Lens coating. Use the transfer matrix method for multilayer stacks. Will refit when changed.">Coating<select
+          id="coat">
           <option value="flat">None (flat 15% of the Fresnel reflectance)</option>
           <option value="single" selected>Single quarter-wave layer (analytic)</option>
         </select></label>
-      <input type="text" id="coatCustom" value="1.38:1, 2.05:2, 1.65:1" hidden spellcheck="false" title="Layers from the air side: refractive index : optical thickness in quarter waves of the design wavelength (~550 nm), separated by commas. Example: 1.38:1, 2.05:2, 1.65:1">
+      <input type="text" id="coatCustom" value="1.38:1, 2.05:2, 1.65:1" hidden spellcheck="false"
+        title="Layers from air to glass. refractive index : optical thickness in quarter waves of the design wavelength (~550 nm), separated by commas. Example: 1.38:1, 2.05:2, 1.65:1">
       <div class="row">
-        <label title="Fit the angular range of the light directions to the lens (until no ghost reaches the sensor any more). Off: give the range and the number of zones yourself; changing them refits."><input type="checkbox" id="zauto" checked> Auto zone range</label>
+        <label
+          title="Fit the angular range of the light directions to the lens until no ghosts reach the sensor. Otherwise manually set the range and the number of zones. Will refit when changed."><input
+            type="checkbox" id="zauto" checked> Auto zone range</label>
       </div>
       <div class="row">
         <label>Max angle (°)<input type="number" id="zmax" min="5" max="85" step="1" value="50" disabled></label>
         <label>Zones<input type="number" id="zcount" min="2" max="48" step="1" value="17" disabled></label>
       </div>
       <button id="bench">Benchmark all methods</button>
-      <div class="row">
+      <div class="row" style="display:none">
         <button id="exportFit">Export for shader pack</button>
-        <select id="exportPrec"><option value="f32" selected>f32</option><option value="f16">f16</option></select>
+        <select id="exportPrec">
+          <option value="f32" selected>f32</option>
+          <option value="f16">f16</option>
+        </select>
       </div>
-      <div id="info">Starting…</div>
+      <div id="info">Starting...</div>
       <br>
     </div>
   </div>
   <!-- <script src="../atmofx-webgpu/src/webgpu-inspector.js"></script> -->
+  <div id="fitPopup">
+    <div id="fitCard">
+      <div id="fitTitle">Fitting lens</div>
+      <div id="fitBar">
+        <div id="fitFill"></div>
+      </div>
+      <div id="fitText"><span id="fitStage"></span><span id="fitPct"></span></div>
+    </div>
+  </div>
   <script src="pbrtDat.js"></script>
   <script src="optics.js"></script>
+  <script src="lens.js"></script>
+  <script src="coating.js"></script>
+  <script src="polyFit.js"></script>
   <script src="shaders.js"></script>
+  <script src="render.js"></script>
   <script src="exportFit.js"></script>
   <script src="exportRaster.js"></script>
   <script src="main.js"></script>

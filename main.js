@@ -27,13 +27,13 @@ const MAX_GHOST_SAMPLES = 1 << 20;
 const SLIDERS = [
   ['deg', 'Polynomial degree (polynomial methods)', 1, 5, 1, 3],
   ['spp', 'log2 samples per ghost and channel (fixed budget)', 10, 20, 1, 15],
-  ['spx', 'log2 samples per ghost pixel (sized budget)', -2, 8, 0.5, 5],
+  ['spx', 'log2 samples per ghost pixel (sized budget)', -2, 8, 0.5, 3],
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
-  ['sun', 'Sun size ×', 0, 8, 0.1, 1],
-  ['expo', 'Exposure (log10)', 3, 8, 0.1, 5],
+  ['sun', 'Sun size', 0, 8, 0.1, 1],
+  ['expo', 'Exposure (log10)', 3, 8, 0.1, 5.5],
   ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 50],
   ['vis', 'Hide ghosts dimmer than (display level /255)', 0, 8, 0.05, 0.5],
-  ['iso', 'Isolate ghost (−1 = all, 0 = brightest)', -1, 100, 1, -1],
+  ['iso', 'Isolate ghost (-1 = all, 0 = brightest)', -1, 100, 1, -1],
   ['grid', 'Sparse grid cells per side', 8, GRID_MAX, 4, 32],
   ['hjit', 'Grid sun-jitter passes per frame (multi-pass)', 1, MAX_JITTER_PASSES, 1, 1],
   ['az', 'Sun azimuth', -0.6, 0.6, 0.01, 0.1],
@@ -333,16 +333,38 @@ function syncZoneInputs(model) {
   $('zcount').value = model.NUM_ZONES;
 }
 
+// Progress popup of the lens fit: the zone search takes the first ZONE_SHARE of the bar, the per-ghost fits the rest
+const ZONE_SHARE = 0.3;
+function showFitProgress(title) {
+  $('fitTitle').textContent = title;
+  setFitProgress(0, 'Preparing');
+  $('fitPopup').classList.add('show');
+  return new Promise(r => requestAnimationFrame(() => setTimeout(r)));   // let it paint before the fit blocks the thread
+}
+function setFitProgress(frac, stage) {
+  const f = Math.max(0, Math.min(1, frac));
+  $('fitFill').style.width = (f * 100).toFixed(1) + '%';
+  $('fitPct').textContent = Math.round(f * 100) + '%';
+  $('fitStage').textContent = stage;
+}
+const hideFitProgress = () => $('fitPopup').classList.remove('show');
+
 async function loadLens(index) {
   isBusy = true;
   setFitControlsDisabled(true);
   try {
+    const label = lensLabel(pbrtDatStrings[index], index);
+    await showFitProgress(`Fitting ${label}`);
     const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0, $('ch5').checked ? 5 : 3);
     selectCoating(model);
-    const label = lensLabel(pbrtDatStrings[index], index);
+    setFitProgress(0, 'Searching ghost zones');
+    await new Promise(r => setTimeout(r));
     await fitGhostPolynomials(model, (done, total, what) => {
+      if (what === 'zone') setFitProgress(ZONE_SHARE * done / total, `Searching zone ${done}/${total}`);
+      else setFitProgress(ZONE_SHARE + (1 - ZONE_SHARE) * (done - 1) / total, `Fitting ghost ${done}/${total}`);
       $('info').textContent = `Fitting ${label}\n` + (what === 'zone' ? `searching zone ${done}/${total}` : `ghost ${done}/${total}`);
     }, { roi: fitRadiusMm(), zones: zoneOptions() });
+    setFitProgress(1, 'Uploading');
     fullModel = model;
     lensIndex = index;
     $('lensSel').value = index;
@@ -350,6 +372,7 @@ async function loadLens(index) {
     configureSlidersForLens(model);
     applyGhostKeep();
   } catch (e) {
+    hideFitProgress();
     $('info').textContent = 'Lens load failed: ' + e.message;
     console.error(e);
     $('lensSel').value = lensIndex;
@@ -357,6 +380,7 @@ async function loadLens(index) {
     setFitControlsDisabled(false);
     return;
   }
+  hideFitProgress();
   setFitControlsDisabled(false);
   isBusy = false;
   if (needsRefit()) loadLens(lensIndex);
@@ -571,7 +595,7 @@ function renderFrame() {
   u.set(cam.forward, 8);
   u.set(cam.sun, 12);
   u[15] = Math.cos(cam.sunRad);
-  u.set([width, height, pixelScale, M.FOCAL_LENGTH, 10 ** getVal('expo'), viewMode, $('dn').checked ? DENOISE_RADIUS : 0, 0], 16);
+  u.set([width, height, pixelScale, M.FOCAL_LENGTH, 10 ** getVal('expo'), viewMode, $('dn').checked ? DENOISE_RADIUS : 0, $('scene').checked ? 1 : 0], 16);
   u.set(camPos, 24);
   u.set([gw, gh, gScale, getVal('upf')], 28);
   device.queue.writeBuffer(renderUniform, 0, u);
