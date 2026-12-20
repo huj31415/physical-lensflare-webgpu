@@ -140,7 +140,7 @@ const uint TILE = 16u;
 const uint GATHER_BATCH = 64u;
 const uint TRI_VEC4 = 12u;
 const uint VERT_VEC4 = ${VERT_VEC4}u;
-const float SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
+const float SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (smaller: more triangles blurred as a whole)
 const float MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 const float SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
 const float SPLAT_RIM = ${glslFloat(SPLAT_RIM)};    // splat soft-rim width, in point spacings
@@ -1828,7 +1828,10 @@ void main() {
 
   uvec2 px = wid * TILE + lid;
   bool inside = px.x < uint(fW) && px.y < uint(fH);
-  vec2 p = vec2(px) + vec2(0.5);
+  // Pixel centre, nudged by a fixed sub-pixel amount: a ghost symmetric about the optical axis has mesh vertices exactly
+  // on the axis, which is a pixel centre row when the buffer height is odd; the centre then lies exactly on an edge
+  // shared by two triangles and rounding decides whether none or both cover it.
+  vec2 p = vec2(px) + vec2(0.5137, 0.5091);
 
   vec3 col = vec3(0.0);
   vec3 lat = vec3(0.0);

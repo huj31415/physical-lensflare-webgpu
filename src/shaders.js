@@ -638,7 +638,9 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
 const TILE = ${GATHER_TILE}u;
 const GATHER_BATCH = 64u;
 const TRI_VEC4 = 12u;
-const SLIVER_T = 1.0;      // a triangle is a sliver when its blur reaches past this x its height
+const SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (a smaller value blurs more
+                           // triangles as a whole: with the shared edges of the rest left sharp, 1.0 showed streaks where the blur is
+                           // about as large as the cells)
 const MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 const SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
 const SPLAT_RIM = ${SPLAT_RIM};     // splat soft-rim width, in point spacings (along the blur's minor axis)
@@ -2070,7 +2072,10 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
   let px = wid.xy * TILE + lid.xy;
   let W = u32(P.c.z);
   let inside = px.x < W && px.y < u32(P.c.w);
-  let p = vec2f(px) + vec2f(0.5);
+  // Pixel centre, nudged by a fixed sub-pixel amount: a ghost that is symmetric about the optical axis has a row of mesh
+  // vertices exactly on the axis, which falls on a pixel centre row when the buffer height is odd. The centre is then
+  // exactly on the edge shared by two triangles and rounding decides whether none or both cover it (a line of wrong colours).
+  let p = vec2f(px) + vec2f(0.5137, 0.5091);
 
   var col = vec3f(0.0);
   var lat = vec3f(0.0);

@@ -60,6 +60,7 @@ const END_MIN_FRACTION = 1 / 32;
 const SYN_MASK_MAX_RAISE = 100;
 
 const FIT_N = 16;           // Chebyshev nodes per axis for the least-squares fit
+const FIT_GRAD_FLOOR = 0.1; // fit weight 1 / (floor^2 + gradient^2): floor as a fraction of the median sensor gradient
 const MASK_N = 24;          // per-zone lookup grid of rho (ghost outline)
 const MASK_RHO_CAP = 2.5;   // value stored where the trace fails or escapes
 const FIT_RHO_MAX = 1.3;    // fit only rays that are valid or near-valid

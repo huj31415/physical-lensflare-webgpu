@@ -277,6 +277,40 @@ function robustSunJacobian(M, seq, c, cands, theta) {
   });
 }
 
+// Least-squares weights of the FIT_N x FIT_N Chebyshev nodes of a pupil box (index a * FIT_N + b), normalised to a mean
+// of 1: 1 / (floor^2 + |Jacobian of the green sensor position|^2) by central differences of the exact trace (one-sided
+// next to a failed ray, a rim weight where both fail). The floor is a fraction of the median gradient so a nearly
+// stationary (focused) region cannot take the whole fit.
+function fitWeights(M, seq, box, dx, dz) {
+  const [u0, u1, v0, v1] = box;
+  const hu = 1e-3 * (u1 - u0), hv = 1e-3 * (v1 - v0);
+  const g2 = new Float64Array(FIT_N * FIT_N).fill(-1);
+  const f = (x, y) => traceCPU(M, seq, M.GCH, x, y, dx, 0, dz);
+  for (let a = 0; a < FIT_N; a++) {
+    for (let b = 0; b < FIT_N; b++) {
+      const px = (u0 + u1) * 0.5 + (u1 - u0) * 0.5 * CHEB_NODES[a];
+      const py = (v0 + v1) * 0.5 + (v1 - v0) * 0.5 * CHEB_NODES[b];
+      const c = f(px, py);
+      if (!c) continue;
+      const d = (p, q, h) => (p && q ? [(p[0] - q[0]) / h, (p[1] - q[1]) / h] : null);
+      const xp = f(px + hu, py), xm = f(px - hu, py), yp = f(px, py + hv), ym = f(px, py - hv);
+      const gx = d(xp || c, xm || c, (xp ? hu : 0) + (xm ? hu : 0)), gy = d(yp || c, ym || c, (yp ? hv : 0) + (ym ? hv : 0));
+      if (!gx || !gy) continue;
+      g2[a * FIT_N + b] = gx[0] * gx[0] + gx[1] * gx[1] + gy[0] * gy[0] + gy[1] * gy[1];
+    }
+  }
+  const valid = Array.from(g2).filter(v => v >= 0).sort((p, q) => p - q);
+  const floor2 = FIT_GRAD_FLOOR * FIT_GRAD_FLOOR * (valid.length ? valid[valid.length >> 1] : 1) + 1e-12;
+  const w = new Float64Array(FIT_N * FIT_N);
+  let sum = 0;
+  for (let i = 0; i < w.length; i++) {
+    w[i] = 1 / (floor2 + (g2[i] >= 0 ? g2[i] : (valid.length ? valid[valid.length - 1] : 1)));
+    sum += w[i];
+  }
+  for (let i = 0; i < w.length; i++) w[i] *= w.length / sum;
+  return w;
+}
+
 // Fit of one ghost in one zone, inside the pupil box tr.box found by findZoneBoxes.
 function fitZone(M, g, m, tr) {
   const seq = M.GHOST_STEPS[g];
@@ -313,6 +347,12 @@ function fitZone(M, g, m, tr) {
 
   // 3. Least-squares fits. Failed rays are skipped; escaped-but-near rays
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
+  //    Every node is weighted by 1 / (FIT_GRAD_FLOOR^2 + |ds/dp|^2) (green channel's sensor Jacobian with respect to the
+  //    pupil point), i.e. the error counts as the pupil-space displacement that would explain it. A ghost map is steep
+  //    near the rim of its pupil region (sensor positions tens of mm away) but nearly flat where the image concentrates;
+  //    an unweighted fit spends its degrees of freedom on the rim and leaves the core, which holds most of the energy,
+  //    off by whole image features (a hollow, squared-off ghost).
+  const wts = fitWeights(M, seq, tr.box, dx, dz);
   let greenSamples = 0;
   for (let c = 0; c < M.NCH; c++) {
     const jCands = [];   // valid samples inside the iris, where the blur Jacobian is sampled
@@ -332,9 +372,10 @@ function fitZone(M, g, m, tr) {
 
         const row = chebBasis2D(qu, qv);
         const vals = [r[0], r[1], r[2], r[3], Math.log(Math.max(r[5], 1e-12))];
+        const w = wts[a * FIT_N + b];
         for (let i = 0; i < POLY_TERMS; i++) {
-          for (let j = 0; j < POLY_TERMS; j++) A[i][j] += row[i] * row[j];
-          for (let o = 0; o < POLY_OUTPUTS; o++) Y[i][o] += row[i] * vals[o];
+          for (let j = 0; j < POLY_TERMS; j++) A[i][j] += w * row[i] * row[j];
+          for (let o = 0; o < POLY_OUTPUTS; o++) Y[i][o] += w * row[i] * vals[o];
         }
         count++;
         if (r[4] <= 1) {
