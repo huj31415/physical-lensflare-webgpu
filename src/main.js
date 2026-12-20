@@ -25,7 +25,7 @@ const MAX_GHOST_SAMPLES = 1 << 20;
 // ---------------------------------------------------------------------------
 // [id, label, min, max, step, default]  (iris / iso ranges are set per lens)
 const SLIDERS = [
-  ['deg', 'Polynomial degree (polynomial methods)', 1, 5, 1, 3],
+  ['deg', 'Polynomial degree (polynomial methods)', 1, 5, 1, 5],
   ['spp', 'log2 samples per ghost and channel (fixed budget)', 10, 20, 1, 15],
   ['spx', 'log2 samples per ghost pixel (sized budget)', -2, 8, 0.5, 3],
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
