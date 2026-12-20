@@ -1,8 +1,7 @@
 // ===========================================================================
-// optics.js — lens parsing, ghost enumeration, CPU ray tracer and the
-// polynomial/mask fitting used by the "Polynomial" method.
-// Everything here is lens-independent state-free: buildLensModel() returns a
-// self-contained model object so lenses can be swapped at runtime.
+// optics.js — set up the optical model configuration constants.
+// Lens parsing and setup in lens.js, lens coatings in coating.js,
+// ghost tracing and polynomial fitting in polyFit.js
 // ===========================================================================
 
 // ---- Configuration shared by the CPU fit and the WGSL code ----------------
@@ -28,7 +27,7 @@ const DEFAULT_MAX_ZONE_DEG = 50;
 const AUTO_ZONE_STEP = DEFAULT_MAX_ZONE_DEG * Math.PI / 180 / (DEFAULT_NUM_ZONES - 1);   // automatic zones: 3.125 deg
 const AUTO_ZONE_CAP = 28 * AUTO_ZONE_STEP;     // automatic zones stop here at the latest (87.5 deg; light at 90 deg grazes the lens)
 const MAX_ZONES = 48;                          // manual zone count limit (GPU buffer size)
-const MAX_ZONE_DEG = 88;
+const MAX_ZONE_DEG = 90;
 
 const STEP_STRIDE = 64;     // u32 per ghost in the step buffer (= workgroup size)
 const MAX_SURFACES = 32;    // lens table lives in 64 vec4 of workgroup memory
@@ -97,6 +96,8 @@ const COAT_SPREAD_NM = 40;      // per-surface variation so ghosts get different
 const COAT_MULTI = 2;
 const COAT_LUT_N = 128;         // samples over cos(incidence) = 0..1
 const coatLutFloats = nch => Math.ceil(nch / 4) * 4;   // per sample: one value per channel, padded to whole vec4
+// Abbe numbers: V = (nd - 1) / (nF - nC) with the d, F and C lines
+const ABBE_D_NM = 587.56, ABBE_F_NM = 486.13, ABBE_C_NM = 656.27;
 const COAT_BAND_NM = 50;        // a colour channel averages the reflectance over +-50 nm around its wavelength
 const COAT_BAND_SAMPLES = 5;
 const COAT_MAX_LAYERS = 12;

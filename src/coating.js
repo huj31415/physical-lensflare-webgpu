@@ -94,7 +94,7 @@ function parseCoatingLayers(text) {
 // Re-optimises the layer thicknesses of a design for a glass of index nGlass behind air (mean reflectance
 // over the visible band at 0 and 30 degrees, plus a penalty on the worst case), Nelder-Mead from each
 // starting set. Quarter waves at 550 nm: the per-surface design wavelength only scales them afterwards.
-function tuneCoatingDesign(design, nGlass) {
+function tuneCoatingDesign(design, nGlass, vGlass = 0) {
   const mats = design.layers.map(l => l[0]);
   const cost = q => {
     if (q.some(x => !(x >= 0.03 && x <= 5))) return 1e3;
@@ -102,7 +102,7 @@ function tuneCoatingDesign(design, nGlass) {
     for (const wl of COAT_TUNE_WL) {
       const nl = mats.map(n => dispersedIndex(n, wl));
       const d = mats.map((n, i) => q[i] * 550 / (4 * n));
-      const ns = dispersedIndex(nGlass, wl);
+      const ns = dispersedIndex(nGlass, wl, vGlass);
       for (const c of COAT_TUNE_COS) {
         const R = 0.5 * (tmmReflectance(c, wl, 1, ns, nl, d, false) + tmmReflectance(c, wl, 1, ns, nl, d, true));
         sum += R; worst = Math.max(worst, R);
@@ -164,14 +164,15 @@ function buildCoatingLUT(M) {
   for (let k = 0; k < M.NUM_SURFACES; k++) {
     if (k === M.IRIS_IDX) continue;
     const nA = k ? M.LENS[k - 1][2] : 1, nB = M.LENS[k][2];
+    const vA = k ? M.ABBE[k - 1] : 0, vB = M.ABBE[k];     // Abbe numbers (0: default dispersion)
     const airA = nA <= 1.0001, airB = nB <= 1.0001;
     let layers = [];
     if (airA !== airB && M.coatDesign) {
-      const glass = airA ? nB : nA;
-      const key = glass.toFixed(4);
+      const glass = airA ? nB : nA, vGlass = airA ? vB : vA;
+      const key = glass.toFixed(4) + '/' + vGlass;
       if (!tuned.has(key)) {
         const d = M.coatDesign;
-        const qw = d.tune ? tuneCoatingDesign(d, glass) : d.layers.map(l => l[1]);
+        const qw = d.tune ? tuneCoatingDesign(d, glass, vGlass) : d.layers.map(l => l[1]);
         tuned.set(key, d.layers.map((l, i) => [l[0], qw[i]]));
       }
       layers = tuned.get(key);                                   // air side first
@@ -180,7 +181,7 @@ function buildCoatingLUT(M) {
     M.coatLayersUsed[k] = layers.length ? (airA ? layers : layers.slice().reverse()).map(l => l.slice()) : null;
     for (let side = 0; side < 2; side++) {
       const stack = side ? layers.slice().reverse() : layers;
-      const n0 = side ? nB : nA, ns = side ? nA : nB;
+      const n0 = side ? nB : nA, ns = side ? nA : nB, v0 = side ? vB : vA, vs = side ? vA : vB;
       const d = stack.map(([n, qw]) => qw * M.coatLambda0[k] / (4 * n));
       const o0 = (k * 2 + side) * (N + 1) * F;
       for (let ch = 0; ch < M.NCH; ch++) {
@@ -190,7 +191,7 @@ function buildCoatingLUT(M) {
           const wl = M.CH.wl[ch] + COAT_BAND_NM * (2 * s / (S - 1) - 1);
           wls.push(wl);
           nl.push(stack.map(([n]) => dispersedIndex(n, wl)));
-          n0w.push(dispersedIndex(n0, wl)); nsw.push(dispersedIndex(ns, wl));
+          n0w.push(dispersedIndex(n0, wl, v0)); nsw.push(dispersedIndex(ns, wl, vs));
           cc = Math.min(cc, n0w[s] > nsw[s] ? Math.sqrt(1 - (nsw[s] / n0w[s]) ** 2) : 0);
         }
         lut[o0 + ch] = cc;

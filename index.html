@@ -22,6 +22,16 @@
         </select></label>
       <label>Lens<select id="lensSel"></select></label>
       <label>Load lens file (.fx, .txt, .dat)<input type="file" id="lensFile" accept=".fx,.txt,.dat"></label>
+      <div class="row">
+        <label
+          title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Will refit when changed"><input
+            type="checkbox" id="fov70" checked> Scale lens to 70° FOV (25.7 mm)</label>
+      </div>
+      <div class="row">
+        <label
+          title="Use the Abbe numbers of the lens file (5th column of a lens row, or the vno column of a .fx file) for the dispersion of each glass; elements without one keep the default dispersion (Abbe number 49.5). Will refit when changed"><input
+            type="checkbox" id="abbe" checked> Use Abbe numbers (where given)</label>
+      </div>
       <label>View<select id="view">
           <option value="0">Selected method</option>
           <option value="1">Ground truth</option>
@@ -79,11 +89,6 @@
         <label
           title="Trace five wavelengths (620, 570, 530, 497, 470 nm) instead of rgb. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 frame time. Will refit when changed"><input
             type="checkbox" id="ch5"> 5 wavelengths (instead of R, G, B)</label>
-      </div>
-      <div class="row">
-        <label
-          title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Will refit when changed"><input
-            type="checkbox" id="fov70" checked> Scale lens to 70° horizontal FOV (25.7 mm)</label>
       </div>
       <label
         title="Lens coating. Use the transfer matrix method for multilayer stacks. Will refit when changed.">Coating<select

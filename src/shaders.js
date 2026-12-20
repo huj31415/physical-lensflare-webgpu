@@ -1,6 +1,6 @@
 // ===========================================================================
 // shaders.js — WGSL for the flare scatter (compute), the optional hardware
-// rasterizer, and the display pass. Constants come from optics.js.
+// rasterizer and display pass are in render.js. Constants come from optics.js.
 // ===========================================================================
 
 const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));

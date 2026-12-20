@@ -9,7 +9,7 @@ function lensLabel(text, index) {
 // ---- Lens prescription in ".fx" form ---------------------------------------
 // One surface per row: radius  thickness  material  [index  vno]  semi-aperture  [ry]
 // "air" rows and the "IRIS" (aperture stop) row have no index / Abbe number. Material names
-// and Abbe numbers are ignored. A thickness written "a/b/c" (zoom positions) uses the first
+// are ignored; the Abbe number is kept (written as the 5th column of the PBRT format, see dispersedIndex). A thickness written "a/b/c" (zoom positions) uses the first
 // value. "#!scale k" scales every length. Other "#" lines and "//" tails are comments; the
 // first comment line becomes the title. Returns the lens in the PBRT format parsePBRTLens reads.
 function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
@@ -34,17 +34,17 @@ function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
     if (!Number.isFinite(radius) || !Number.isFinite(thickness) || nums.some(Number.isNaN)) {
       throw new Error(`cannot read row "${line}"`);
     }
-    let n, sa;
+    let n, sa, vno = 0;
     if (matl === 'air' || matl === 'iris') {
       n = 1;
       sa = nums[0];
     } else if (nums.length >= 3) {
-      [n, , sa] = nums;            // index, vno (ignored), semi-aperture, [ry]
+      [n, vno, sa] = nums;         // index, vno, semi-aperture, [ry]
     } else {
       throw new Error(`row "${line}" needs index, vno and semi-aperture`);
     }
     if (!(sa > 0)) throw new Error(`row "${line}" has no semi-aperture`);
-    rows.push({ iris: matl === 'iris', radius, thickness, n, sa });
+    rows.push({ iris: matl === 'iris', radius, thickness, n, vno: vno > 0 ? vno : 0, sa });
   }
   if (!rows.length) throw new Error('no surface rows found');
   if (!rows.some(r => r.iris)) throw new Error('no IRIS row (aperture stop)');
@@ -52,10 +52,10 @@ function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
   const fmt = v => +v.toPrecision(8);
   const lines = rows.map(r => r.iris
     ? `0 ${fmt(r.thickness * scale)} 0 ${fmt(2 * r.sa * scale)}`
-    : `${fmt(r.radius * scale)} ${fmt(r.thickness * scale)} ${fmt(r.n)} ${fmt(2 * r.sa * scale)}`);
+    : `${fmt(r.radius * scale)} ${fmt(r.thickness * scale)} ${fmt(r.n)} ${fmt(2 * r.sa * scale)}${r.vno ? ` ${fmt(r.vno)}` : ''}`);
   const name = (title || fallbackTitle).replace(/[#<>&"]/g, '');
   const header = `# ${name}${scale !== 1 ? ` (scale ${scale})` : ''}`;
-  return [header, '# radius thickness N aperture', ...lines].join('\n') + '\n';
+  return [header, '# radius thickness N aperture [Abbe number]', ...lines].join('\n') + '\n';
 }
 
 // Focal length of a lens that sees `fovDeg` across the sensor width (a full-frame 70 degrees: 25.7 mm)
@@ -64,7 +64,7 @@ const fovFocalLength = fovDeg => SENSOR_WIDTH / 2 / Math.tan(fovDeg * Math.PI / 
 // targetFocal > 0 scales the whole lens (radii, thicknesses, apertures) to that focal length; the optics are
 // the same, so ghosts keep their shapes and the f-number, only the field of view changes
 function parsePBRTLens(datText, targetFocal = 0) {
-  const LENS = [];                 // [radius, thicknessToNext, n, semiAperture]
+  const LENS = [];                 // [radius, thicknessToNext, n, semiAperture, Abbe number (0: none)]
   let IRIS_IDX = -1;
 
   for (const rawLine of datText.split('\n')) {
@@ -74,13 +74,13 @@ function parsePBRTLens(datText, targetFocal = 0) {
     const vals = line.split(/\s+/).map(tok => (tok.toLowerCase() === 'air' ? 1 : Number(tok)));
     if (vals.length < 4 || vals.some(Number.isNaN)) continue;
 
-    const [radius, thickness, rawIOR, apertureDiam] = vals;
+    const [radius, thickness, rawIOR, apertureDiam, vno = 0] = vals;   // optional 5th column: Abbe number
     const semiAperture = apertureDiam * 0.5;
     if (radius === 0 && rawIOR === 0) {
       IRIS_IDX = LENS.length;
-      LENS.push([1e4, thickness, 1.0, semiAperture]);
+      LENS.push([1e4, thickness, 1.0, semiAperture, 0]);
     } else {
-      LENS.push([radius === 0 ? 1e6 : radius, thickness, rawIOR === 0 ? 1.0 : rawIOR, semiAperture]);
+      LENS.push([radius === 0 ? 1e6 : radius, thickness, rawIOR === 0 ? 1.0 : rawIOR, semiAperture, rawIOR > 1.0001 && vno > 0 ? vno : 0]);
     }
   }
   if (IRIS_IDX < 0) throw new Error('lens has no aperture stop (row with radius 0 and n 0)');
@@ -119,13 +119,19 @@ function sphereSag(R, h) {
   return R - Math.sign(R) * Math.sqrt(Math.max(0, R * R - h * h));
 }
 
-// Index at wavelength wl for a material of index n at 550 nm (simple Cauchy-like model; air stays 1)
-function dispersedIndex(n, wl) {
-  return n > 1.0001 ? n + (n - 1) * 0.035 * ((550 / wl) ** 2 - 1) : 1;
+// Index at wavelength wl for a material of index n (air stays 1). Without an Abbe number: a Cauchy-like model with
+// a fixed dispersion (n at 550 nm; equivalent to V = 49.5 for every glass). With one (V > 0): n(l) = A + B / l^2 with
+// B from nF - nC = (nd - 1) / V and A from n = nd at the d line. Both are linear in 1 / l^2, so the colour images of a
+// ghost stay evenly spaced in the order of the wavelengths.
+function dispersedIndex(n, wl, V = 0) {
+  if (!(n > 1.0001)) return 1;
+  if (!(V > 0)) return n + (n - 1) * 0.035 * ((550 / wl) ** 2 - 1);
+  const B = ((n - 1) / V) / (1 / (ABBE_F_NM * ABBE_F_NM) - 1 / (ABBE_C_NM * ABBE_C_NM));
+  return n + B * (1 / (wl * wl) - 1 / (ABBE_D_NM * ABBE_D_NM));
 }
 
 // ---- Model: geometry, dispersion, ghost enumeration ------------------------
-function buildLensModel(datText, index, targetFocal = 0, nch = 3) {
+function buildLensModel(datText, index, targetFocal = 0, nch = 3, useAbbe = false) {
   const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText, targetFocal);
   const NUM_SURFACES = LENS.length;
   if (NUM_SURFACES > MAX_SURFACES) throw new Error(`lens has ${NUM_SURFACES} surfaces (max ${MAX_SURFACES})`);
@@ -133,9 +139,10 @@ function buildLensModel(datText, index, targetFocal = 0, nch = 3) {
   const Z_POS = [0];
   for (let k = 0; k < NUM_SURFACES; k++) Z_POS.push(Z_POS[k] + LENS[k][1]);
 
-  // Dispersion-adjusted index per [channel][surface] (simple Cauchy-like model)
+  // Dispersion-adjusted index per [channel][surface]; ABBE: the Abbe number of each surface's glass (0: the default model)
   const CH = CHANNEL_SETS[nch];
-  const IOR = CH.wl.map(wl => LENS.map(s => dispersedIndex(s[2], wl)));
+  const ABBE = LENS.map(s => (useAbbe ? s[4] : 0));
+  const IOR = CH.wl.map(wl => LENS.map((s, k) => dispersedIndex(s[2], wl, ABBE[k])));
 
   // Per-surface quarter-wave design wavelength
   const coatLambda0 = LENS.map((_, k) => COAT_LAMBDA0_NM + COAT_SPREAD_NM * Math.sin(2.39996 * (k + 1)));
@@ -167,7 +174,7 @@ function buildLensModel(datText, index, targetFocal = 0, nch = 3) {
     // the pupil disc on the plane z = 0 (the launch plane of every trace)
     PUPIL_SAG: sphereSag(LENS[0][0], LENS[0][3]),
     Z_POS, Z_SENSOR: Z_POS[NUM_SURFACES],
-    IOR, coatLambda0, ghosts, NUM_GHOSTS: ghosts.length, GHOST_STEPS,
+    IOR, ABBE, coatLambda0, ghosts, NUM_GHOSTS: ghosts.length, GHOST_STEPS,
     NCH: nch, CH, GCH: CH.mid, SUN_J_FLOATS: 4 * nch,   // channels; the middle (green) one carries the box search and the footprint
     coatMode: 1, coatDesign: null, coatName: '', coatLUT: null, zones: null, coefs: null, maskBase: 0, fitMs: 0,
   };

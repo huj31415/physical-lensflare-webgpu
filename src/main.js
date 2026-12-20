@@ -324,7 +324,7 @@ function selectCoating(model) {
 // Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
 const zoneOptions = () => ({ auto: $('zauto').checked, maxDeg: getVal('zmax'), count: getVal('zcount') });
 function setFitControlsDisabled(disabled) {
-  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70', 'ch5'].forEach(id => { $(id).disabled = disabled; });
+  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70', 'ch5', 'abbe'].forEach(id => { $(id).disabled = disabled; });
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = disabled || $('zauto').checked; });
 }
 // Show the zone layout of the fitted model
@@ -355,7 +355,7 @@ async function loadLens(index) {
   try {
     const label = lensLabel(pbrtDatStrings[index], index);
     await showFitProgress(`Fitting ${label}`);
-    const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0, $('ch5').checked ? 5 : 3);
+    const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0, $('ch5').checked ? 5 : 3, $('abbe').checked);
     selectCoating(model);
     setFitProgress(0, 'Searching ghost zones');
     await new Promise(r => setTimeout(r));
@@ -689,7 +689,7 @@ function tryRefitCoating() {
 showCustomCoating();
 // The zone layout is baked into the fit too: any change refits
 // The lens scale is baked into the fit too
-$('fov70').onchange = $('ch5').onchange = () => { if (!isBusy) loadLens(lensIndex); };
+$('fov70').onchange = $('ch5').onchange = $('abbe').onchange = () => { if (!isBusy) loadLens(lensIndex); };
 $('zauto').onchange = () => {
   if (isBusy) return;
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = $('zauto').checked; });
