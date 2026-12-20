@@ -1,0 +1,187 @@
+:root {
+  --bg: #eceae4;
+  --fg: #1c1c1a;
+  --panel: rgba(250, 249, 245, .92);
+  --line: #bdbab0;
+  --acc: #0b57d0;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px)
+}
+
+@media (prefers-color-scheme:dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0c0d10;
+    --fg: #e6e6e2;
+    --panel: rgba(22, 24, 28, .92);
+    --line: #3b3e45;
+    --acc: #7fb0ff;
+    color-scheme: dark
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #0c0d10;
+  --fg: #e6e6e2;
+  --panel: rgba(22, 24, 28, .92);
+  --line: #3b3e45;
+  --acc: #7fb0ff;
+  color-scheme: dark
+}
+
+html {
+  scroll-padding-top: env(safe-area-inset-top, 0px);
+  height: 100%
+}
+
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.4 system-ui, sans-serif;
+  overflow: hidden
+}
+
+canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none
+}
+
+#ui {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  right: 8px;
+  width: 264px;
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px
+}
+
+#ui label {
+  display: block;
+  margin: 6px 0 0
+}
+
+#ui label span {
+  display: flex;
+  justify-content: space-between
+}
+
+#ui input[type=range],
+#ui select,
+#ui button {
+  width: 100%;
+  box-sizing: border-box;
+  accent-color: var(--acc)
+}
+
+#ui input[type=number],
+#ui input[type=text] {
+  width: 100%;
+  box-sizing: border-box;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px
+}
+
+#ui select,
+#ui button {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px
+}
+
+#ui button {
+  margin-top: 8px;
+  cursor: pointer
+}
+
+.row {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px
+}
+
+.row label {
+  margin: 0;
+  flex: 1
+}
+
+#info {
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: pre-line
+}
+
+small {
+  opacity: .75
+}
+
+.hidden {
+  display: none
+}
+
+/* progress popup while a lens is fitted */
+#fitPopup {
+  position: fixed;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .35);
+  z-index: 10
+}
+
+#fitPopup.show {
+  display: flex
+}
+
+#fitCard {
+  width: min(380px, 86vw);
+  padding: 16px 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .35)
+}
+
+#fitTitle {
+  font-weight: 600;
+  margin-bottom: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap
+}
+
+#fitBar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--line);
+  overflow: hidden
+}
+
+#fitFill {
+  height: 100%;
+  width: 0;
+  background: var(--acc)
+}
+
+#fitText {
+  margin-top: 8px;
+  font-size: 12px;
+  opacity: .8;
+  display: flex;
+  justify-content: space-between
+}
