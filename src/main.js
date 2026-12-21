@@ -686,7 +686,7 @@ $('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${le
 $('lensSel').value = DEFAULT_LENS;
 $('lensSel').onchange = () => loadLens(getVal('lensSel'));
 // Coating selector: the designs of optics.js, then a custom stack. The coating is baked into the fit: any change refits.
-$('coat').insertAdjacentHTML('beforeend', Object.entries(COAT_DESIGNS).map(([key, d]) => `<option value="${key}">${d.name}</option>`).join('') +
+$('coat').insertAdjacentHTML('beforeend', Object.entries(COAT_DESIGNS).map(([key, d]) => `<option value="${key}" ${d.selected ? 'selected' : ''}>${d.name}</option>`).join('') +
   '<option value="custom">Custom stack (index:quarter waves, air side first)</option>');
 $('coat').value = 'single';
 const showCustomCoating = () => { $('coatCustom').hidden = $('coat').value !== 'custom'; };
@@ -709,22 +709,57 @@ $('zauto').onchange = () => {
   if ($('zauto').checked) loadLens(lensIndex);   // switching to manual only unlocks the fields: the fit changes once a value does
 };
 $('zmax').onchange = $('zcount').onchange = () => { if (!isBusy && !$('zauto').checked) loadLens(lensIndex); };
-// Upload a lens prescription (.fx rows: radius thickness material [index vno] semi-aperture)
+// Adds lens texts (PBRT rows) to the Lens list; a lens that is already in it is not added twice. Returns the indices.
+function addLenses(texts) {
+  return texts.map(pbrt => {
+    let index = pbrtDatStrings.indexOf(pbrt);
+    if (index < 0) {
+      pbrtDatStrings.push(pbrt);
+      index = pbrtDatStrings.length - 1;
+      $('lensSel').insertAdjacentHTML('beforeend', `<option value="${index}">${lensLabel(pbrt, index)}</option>`);
+    }
+    return index;
+  });
+}
+
+// Upload a lens prescription: .dat rows (as written by "Download lens"), .fx rows (radius thickness material
+// [index vno] semi-aperture) or a lens data file (*.data.ts; one lens per zoom station), see lensData.js
 $('lensFile').onchange = async e => {
   const file = e.target.files[0];
   e.target.value = '';
-  if (!file || isBusy && !fullModel) return;
+  if (!file) return;
+  if (isBusy) { $('info').dataset.b = '\nWait for the current fit to finish before loading a lens file'; return; }
   try {
-    const pbrt = fxToPBRT(await file.text(), file.name.replace(/\.[^.]*$/, ''));
-    parsePBRTLens(pbrt);   // validate before adding it to the list
-    pbrtDatStrings.push(pbrt);
-    const index = pbrtDatStrings.length - 1;
-    $('lensSel').insertAdjacentHTML('beforeend', `<option value="${index}">${lensLabel(pbrt, index)}</option>`);
-    loadLens(index);
+    const lenses = lensFileToPBRT(await file.text(), file.name);
+    lenses.forEach(parsePBRTLens);   // validate before adding any to the list
+    const indices = addLenses(lenses);
+    loadLens(indices[0]);
+    if (lenses.length > 1) $('info').dataset.b = `\nAdded ${lenses.length} lenses (zoom stations) from ${file.name}; pick the others from the Lens list`;
   } catch (err) {
     $('info').textContent = `Could not read ${file.name}: ${err.message}`;
     console.error(err);
   }
+};
+
+// The loaded lens (also an uploaded or catalog one) as .dat rows: what the Lens list holds, before any scaling to the field of view
+const lensDatText = () => lensToDat(pbrtDatStrings[lensIndex]);
+$('lensCopy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(lensDatText());
+    $('info').dataset.b = '\nCopied the lens prescription (.dat rows) to the clipboard';
+  } catch (err) {
+    $('info').dataset.b = '\nCould not copy: ' + err.message;
+  }
+};
+$('lensSave').onclick = () => {
+  const text = lensDatText();
+  const title = text.split('\n')[0].replace(/^#\s*/, '');
+  const name = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'lens';
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: name + '.dat' });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  $('info').dataset.b = `\nDownloaded ${name}.dat`;
 };
 
 // Export the current fit (kept ghosts, current degree) and the compute rasterizer with the

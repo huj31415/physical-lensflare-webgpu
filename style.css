@@ -149,6 +149,7 @@ small {
 }
 
 #lensCard {
+  min-width: 70vw;
   max-width: 96vw;
   max-height: 96vh;
   overflow: auto;
@@ -277,4 +278,180 @@ small {
   opacity: .8;
   display: flex;
   justify-content: space-between
+}
+
+/* lens catalog popup */
+#catPopup {
+  position: fixed;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .35);
+  z-index: 11
+}
+
+#catPopup.show {
+  display: flex
+}
+
+#catCard {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 96vw);
+  height: min(840px, 94vh);
+  padding: 12px 14px;
+  background: var(--panel);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .35);
+  backdrop-filter: blur(6px)
+}
+
+#catHead {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 8px
+}
+
+#catHead small {
+  flex: 1
+}
+
+#catClose {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  width: 28px;
+  height: 28px;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer
+}
+
+#catCtl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 14px;
+  font-size: 13px
+}
+
+#catCtl label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px
+}
+
+#catCtl label.wide {
+  flex: 1 1 220px
+}
+
+#catCtl label.chk {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px
+}
+
+#catCtl label span {
+  display: flex;
+  gap: 4px
+}
+
+#catCtl input[type=number] {
+  width: 70px
+}
+
+#catCtl input,
+#catCtl select,
+#catCtl button,
+.catAct select,
+.catAct button {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font: inherit
+}
+
+#catCtl select {
+  max-width: 190px
+}
+
+#catCtl input[type=checkbox] {
+  padding: 0;
+  accent-color: var(--acc)
+}
+
+#catCtl button,
+.catAct button {
+  cursor: pointer
+}
+
+.catAct button:disabled {
+  cursor: default;
+  opacity: .45
+}
+
+#catCount {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  opacity: .8
+}
+
+#catList {
+  flex: 1;
+  overflow: auto;
+  border-top: 1px solid var(--line)
+}
+
+.catRow {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line)
+}
+
+.catRow:hover {
+  background: rgba(127, 127, 127, .12)
+}
+
+.catMain {
+  flex: 1;
+  min-width: 0
+}
+
+.catSub,
+.catMeta {
+  font-size: 12px;
+  opacity: .75;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap
+}
+
+.catAct {
+  display: flex;
+  gap: 6px;
+  flex: none
+}
+
+.catAct select {
+  max-width: 220px
+}
+
+#catMore {
+  display: block;
+  margin: 8px auto;
+  padding: 4px 14px;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer
 }

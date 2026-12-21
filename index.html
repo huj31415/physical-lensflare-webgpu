@@ -4,24 +4,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Lens flare ghost lab</title>
+  <title>WebGPU Physical Lens Flares</title>
   <link rel="stylesheet" href="style.css">
 </head>
 
 <body>
   <canvas id="c"></canvas>
   <div id="ui">
-    <b id="title">Lens flare ghost lab</b><br>
+    <b id="title">WebGPU physical lens flares</b><br>
     <div id="settings">
       <small>Drag to look, WASD to move</small>
-      <label>Method<select id="method">
+      <label>Render method<select id="method">
           <option value="1">Polynomial (zoned, fitted)</option>
           <option value="0">Ray traced (ground truth)</option>
           <option value="2">Sparse ray grid, traced (Hullin 2011)</option>
           <option value="3" selected>Sparse ray grid, polynomial vertices</option>
         </select></label>
       <label>Lens<select id="lensSel"></select></label>
-      <label>Load lens file (.fx, .txt, .dat)<input type="file" id="lensFile" accept=".fx,.txt,.dat"></label>
+      <label
+        title="A .dat file (radius thickness N aperture [Abbe number]), a .fx file, or a LensVisualizer lens data file (*.data.ts, one lens per zoom station)">Load
+        lens file (.dat, .fx, .data.ts)<input type="file" id="lensFile" accept=".dat,.fx,.txt,.ts"></label>
+      <div class="row">
+        <button id="lensCopy" title="Copy the loaded lens prescription (.dat rows) to the clipboard">Copy .dat</button>
+        <button id="lensSave" title="Download the loaded lens prescription as a .dat file">Download .dat</button>
+      </div>
+      <button id="catBrowse" hidden title="Search lens prescriptions by brand, focal length, patent year, mount and format, and add one to the Lens list">Browse lens catalog</button>
       <div class="row">
         <label
           title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Will refit when changed"><input
@@ -32,7 +39,20 @@
           title="Use the Abbe numbers of the lens file (5th column of a lens row, or the vno column of a .fx file) for the dispersion of each glass; elements without one keep the default dispersion (Abbe number 49.5). Will refit when changed"><input
             type="checkbox" id="abbe" checked> Use Abbe numbers (where given)</label>
       </div>
-      <button id="lensView" title="Side view of the loaded lens with the path of the light; follows the sun, iris and isolate ghost sliders">Show lens drawing</button>
+      <label>Iris blades<select id="blades">
+          <option value="0">Circle</option>
+          <option value="5">5</option>
+          <option value="6">6</option>
+          <option value="8">8</option>
+          <option value="10" selected>10</option>
+        </select></label>
+      <label
+        title="Lens coating. Uses the transfer matrix method for multilayer stacks. Will refit when changed.">Coating<select
+          id="coat">
+          <option value="flat">None (flat 15% of the Fresnel reflectance)</option>
+          <option value="single">Single quarter-wave layer (analytic)</option>
+        </select></label>
+      <button id="lensView" title="Side view of the loaded lens with the path of the light; follows the sun, iris and isolate ghost sliders">Show lens plot</button>
       <label>View<select id="view">
           <option value="0">Selected method</option>
           <option value="1">Ground truth</option>
@@ -48,13 +68,6 @@
           <option value="2" selected>Single pass, fitted defocus blur (compute)</option>
         </select></label>
       <div id="sl"></div>
-      <label>Iris blades<select id="blades">
-          <option value="0">Circle</option>
-          <option value="5">5</option>
-          <option value="6">6</option>
-          <option value="8">8</option>
-          <option value="10" selected>10</option>
-        </select></label>
       <label
         title="The flare is accumulated at a fraction of the image resolution (ghosts are smooth) and reconstructed when displayed. Cheaper by about the square of the divisor.">Ghost
         buffer resolution<select id="gres">
@@ -91,12 +104,6 @@
           title="Trace five wavelengths (620, 570, 530, 497, 470 nm) instead of rgb. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 frame time. Will refit when changed"><input
             type="checkbox" id="ch5"> 5 wavelengths (instead of R, G, B)</label>
       </div>
-      <label
-        title="Lens coating. Use the transfer matrix method for multilayer stacks. Will refit when changed.">Coating<select
-          id="coat">
-          <option value="flat">None (flat 15% of the Fresnel reflectance)</option>
-          <option value="single" selected>Single quarter-wave layer (analytic)</option>
-        </select></label>
       <input type="text" id="coatCustom" value="1.38:1, 2.05:2, 1.65:1" hidden spellcheck="false"
         title="Layers from air to glass. refractive index : optical thickness in quarter waves of the design wavelength (~550 nm), separated by commas. Example: 1.38:1, 2.05:2, 1.65:1">
       <div class="row">
@@ -130,14 +137,41 @@
       <div id="fitText"><span id="fitStage"></span><span id="fitPct"></span></div>
     </div>
   </div>
+  <div id="catPopup">
+    <div id="catCard">
+      <div id="catHead"><b>Lens catalog</b><small id="catSource"></small><button id="catClose" title="Close (Esc)">&times;</button></div>
+      <div id="catCtl">
+        <label class="wide">Search<input type="search" id="catText" placeholder="name, patent, maker, key"></label>
+        <label>Brand<select id="catBrand"></select></label>
+        <label>Mount<select id="catMount"></select></label>
+        <label>Format<select id="catFormat"></select></label>
+        <label title="Lenses whose focal length range reaches into this range">Focal length (mm)
+          <span><input type="number" id="catFMin" min="0" step="any" placeholder="from"><input type="number" id="catFMax" min="0" step="any" placeholder="to"></span></label>
+        <label>Patent year
+          <span><input type="number" id="catYMin" step="1" placeholder="from"><input type="number" id="catYMax" step="1" placeholder="to"></span></label>
+        <label>Sort<select id="catSort">
+            <option value="name">Brand, name</option>
+            <option value="focal">Focal length</option>
+            <option value="year">Patent year (newest first)</option>
+            <option value="yearUp">Patent year (oldest first)</option>
+            <option value="fno">Aperture (fastest first)</option>
+            <option value="surfaces">Surfaces (fewest first)</option>
+          </select></label>
+        <label class="chk" title="Lenses with more surfaces than the ghost tracer supports (48), or ghosts that need more steps than the limit, are hidden"><input type="checkbox" id="catLoadable" checked> Only lenses that can be loaded</label>
+        <button id="catReset">Clear filters</button>
+      </div>
+      <div id="catCount"></div>
+      <div id="catList"></div>
+    </div>
+  </div>
   <div id="lensPopup">
     <div id="lensCard">
       <div id="lensHead"><b>Lens drawing</b><button id="lensClose" title="Close (Esc)">&times;</button></div>
       <div id="lensCtl">
-        <label title="Angle of the light off the optical axis, for this drawing only. Follows the sun of the scene until it is moved; the button goes back to it">Sun angle <input type="range" id="lensAngle" min="0" max="89" step="0.1" value="0"> <span id="lensAngleV"></span></label>
-        <button id="lensAngleReset" title="Follow the sun of the scene again">Scene sun</button>
+        <label title="Angle of the light off the optical axis, for this drawing only. Follows the sun of the scene until it is moved; click the button to reset">Sun angle <input type="range" id="lensAngle" min="0" max="89" step="0.1" value="0"> <span id="lensAngleV"></span></label>
+        <button id="lensAngleReset" title="Follow the sun of the scene">Track sun</button>
         <label title="Same as the isolate ghost slider of the scene (-1: none, 0: brightest)">Ghost <input type="range" id="lensGhost" min="-1" max="0" step="1" value="-1"> <span id="lensGhostV"></span></label>
-        <label title="Also draw the refracted path of the light when a ghost is isolated"><input type="checkbox" id="lensNormal"> Also draw the normal path</label>
+        <label title="Also draw the refracted path of the light when a ghost is isolated"><input type="checkbox" id="lensNormal"> Draw normal path</label>
       </div>
       <canvas id="lensCanvas"></canvas>
       <div id="lensCaption"></div>
@@ -146,6 +180,7 @@
   <script src="src/pbrtDat.js"></script>
   <script src="src/optics.js"></script>
   <script src="src/lens.js"></script>
+  <script src="src/lensData.js"></script>
   <script src="src/coating.js"></script>
   <script src="src/polyFit.js"></script>
   <script src="src/shaders.js"></script>
@@ -154,6 +189,7 @@
   <script src="src/exportRaster.js"></script>
   <script src="src/main.js"></script>
   <script src="src/lensView.js"></script>
+  <script src="src/lensCatalog.js"></script>
 </body>
 
 </html>

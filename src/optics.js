@@ -111,7 +111,7 @@ const COAT_MAX_LAYERS = 12;
 // of each surface (as real coatings are designed per element), starting from `layers` and every `alt` set.
 // Materials: MgF2 1.38, Al2O3 1.65, SiO2 1.46, ZrO2 2.05, TiO2 2.35 (index at 550 nm).
 const COAT_DESIGNS = {
-  mgf2:  { name: 'Single layer MgF2 (exact)', layers: [[1.38, 1]], tune: false },
+  mgf2:  { name: 'Single layer MgF2 (exact)', layers: [[1.38, 1]], tune: false, selected: true },
   two:   { name: '2 layers (MgF2 / ZrO2)', layers: [[1.38, 1], [2.05, 1.92]], tune: true },
   three: { name: '3 layers (MgF2 / ZrO2 / Al2O3)', layers: [[1.38, 1], [2.05, 1.92], [1.65, 1.94]], tune: true,
     alt: [[[1.38, 1], [2.05, 2], [1.65, 1]]] },
