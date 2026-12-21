@@ -285,19 +285,23 @@ let pbrtDatStrings = [
   `
     # Nikon 13.2 mm f/8 ultrawide retrofocus US3728011
     # radius thickness index 	aperture  vno
+    # Prescription of the patent (f 13.2, F/8, 118 degrees, back focus 37.517). Apertures are clear diameters that the
+    # full field needs (traced), except the first two gaps, where the rims would cross above 84.
     57.2    3.9   1.77279  106.0   49.5
-    43.0   11.9   1.0       86.0   
-    51.0    3.0   1.7335    86.0   51.0
+    43.0   11.9   1.0       84.0   
+    51.0    3.0   1.7335    84.0   51.0
     37.5    9.3   1.0       72.0   
     48.2   13.5   1.732     72.0   53.7
    190.0    0.1   1.0       72.0   
-    28.5    1.0   1.7335    42.0   51.0
+    28.5    1.2   1.7335    42.0   51.0
     17.6    3.3   1.0       32.0   
     22.5    1.0   1.7320    32.0   53.7
     13.2    3.0   1.0       26.0   
     17.6    1.0   1.732     26.0   53.7
     12.0    6.5   1.0       20.0
-    # filter
+    # filter (two flat faces)
+    1e5     1.2   1.51743   20.0
+    1e5     0.5   1.0       20.0
    350.0    3.0   1.83739   20.0   43.5
     12.08  12.3   1.54072   15.0   47.2
    -15.8    0.1   1.0       15.0
@@ -305,7 +309,10 @@ let pbrtDatStrings = [
      7.45   1.7   1.0       10.0
     11.9    2.8   1.59507    8.0   35.6
     -9.0    0.9   1.60311    8.0   60.7
-     0.0    1.6   0.0        5.0
+    # flat rear face of the cemented doublet, then the stop in the air gap behind it ("immediately behind the third
+    # group"; the patent gives no position within the 1.6 mm gap)
+     1e5    0.2   1.0        8.0
+     0.0    1.4   0.0        5.0
      1e5    4.1   1.59507    9.0   35.6
    -10.5    0.6   1.0       12.0
    -13.1    1.5   1.86074   12.0   23.1
@@ -314,7 +321,7 @@ let pbrtDatStrings = [
     -9.6    0.1   1.0       17.0
    900.0    0.8   1.8663    17.0   37.9
     30.7    5.7   1.48749   17.0   70.0
-   -14.910  0.0   1.0       17.0
+   -14.901  0.0   1.0       17.0
   `,
   `
     # Tessar anamorphic tele prime, 100mm
