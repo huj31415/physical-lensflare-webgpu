@@ -686,7 +686,7 @@ $('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${le
 $('lensSel').value = DEFAULT_LENS;
 $('lensSel').onchange = () => loadLens(getVal('lensSel'));
 // Coating selector: the designs of optics.js, then a custom stack. The coating is baked into the fit: any change refits.
-$('coat').insertAdjacentHTML('beforeend', Object.entries(COAT_DESIGNS).map(([key, d]) => `<option value="${key}" ${d.selected ? 'selected' : ''}>${d.name}</option>`).join('') +
+$('coat').insertAdjacentHTML('beforeend', Object.entries(COAT_DESIGNS).map(([key, d]) => `<option value="${key}">${d.name}</option>`).join('') +
   '<option value="custom">Custom stack (index:quarter waves, air side first)</option>');
 $('coat').value = 'single';
 const showCustomCoating = () => { $('coatCustom').hidden = $('coat').value !== 'custom'; };
