@@ -202,7 +202,7 @@ function resize() {
 
   accFrames = 0;
   rebuildBindGroups();
-  if (needsRefit()) loadLens(lensIndex);   // a taller window than the one the fit was made for
+  updateRefitButton();   // a taller window than the one the fit was made for needs a refit
 }
 
 // The flare is accumulated in a buffer of 1/gScale of the image resolution; the display reconstructs it
@@ -225,7 +225,43 @@ $('gres').onchange = () => {
 };
 
 // The polynomial fit only covers a region of interest on the sensor (see optics.js)
-const needsRefit = () => !isBusy && fullModel && fullModel.roi < fitRadiusMm() * ROI_PER_IMAGE_RADIUS - 0.5;
+const fitRoiMm = () => Math.max(MIN_ROI_MM, fitRadiusMm() * ROI_PER_IMAGE_RADIUS);
+const needsRefit = () => fullModel && fullModel.roi < fitRoiMm() - 0.5;
+
+// Everything the fit depends on, as the controls show it now (or for lens `index`). The zone fields only count with
+// manual zones: with automatic ones the inputs only display the fitted layout.
+function fitConfig(index = getVal('lensSel')) {
+  const auto = $('zauto').checked, coat = $('coat').value;
+  return {
+    lens: pbrtDatStrings[index],
+    fov70: $('fov70').checked, ch5: $('ch5').checked, abbe: $('abbe').checked,
+    coat, coatCustom: coat === 'custom' ? $('coatCustom').value.trim() : '',
+    zauto: auto, zmax: auto ? 0 : getVal('zmax'), zcount: auto ? 0 : getVal('zcount'),
+  };
+}
+// The configuration of the fit that is on the GPU, and the default one (the only one that is cached, see fitCache.js)
+let appliedFit = null;
+const DEFAULT_FIT_JSON = JSON.stringify({
+  lens: pbrtDatStrings[DEFAULT_LENS], fov70: true, ch5: false, abbe: true,
+  coat: 'single', coatCustom: '', zauto: true, zmax: 0, zcount: 0,
+});
+
+// Changes that need a refit are not applied when they are made: the Refit button applies them all at once
+const FIT_CHANGE_NAMES = { lens: 'lens', fov70: '70° FOV scaling', ch5: 'wavelengths', abbe: 'Abbe numbers', coat: 'coating', coatCustom: 'coating',
+  zauto: 'zones', zmax: 'zones', zcount: 'zones' };
+function pendingChanges() {
+  if (!appliedFit) return [];
+  const now = fitConfig(), names = new Set();
+  Object.keys(now).forEach(k => { if (now[k] !== appliedFit[k]) names.add(FIT_CHANGE_NAMES[k]); });
+  if (needsRefit()) names.add('window size');
+  return [...names];
+}
+function updateRefitButton() {
+  const btn = $('refit'), names = pendingChanges();
+  btn.disabled = isBusy || !names.length;
+  btn.classList.toggle('pending', names.length > 0);
+  btn.textContent = names.length ? 'Refit to apply: ' + names.join(', ') : 'Refit (nothing to apply)';
+}
 
 // ---------------------------------------------------------------------------
 // Lens loading: parse -> fit (CPU) -> upload
@@ -337,7 +373,7 @@ function selectCoating(model) {
 // Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
 const zoneOptions = () => ({ auto: $('zauto').checked, maxDeg: getVal('zmax'), count: getVal('zcount') });
 function setFitControlsDisabled(disabled) {
-  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70', 'ch5', 'abbe'].forEach(id => { $(id).disabled = disabled; });
+  ['lensSel', 'coat', 'coatCustom', 'zauto', 'fov70', 'ch5', 'abbe', 'refit'].forEach(id => { $(id).disabled = disabled; });
   ['zmax', 'zcount'].forEach(id => { $(id).disabled = disabled || $('zauto').checked; });
 }
 // Show the zone layout of the fitted model
@@ -365,21 +401,31 @@ const hideFitProgress = () => $('fitPopup').classList.remove('show');
 async function loadLens(index) {
   isBusy = true;
   setFitControlsDisabled(true);
+  updateRefitButton();
   try {
     const label = lensLabel(pbrtDatStrings[index], index);
-    await showFitProgress(`Fitting ${label}`);
-    const model = buildLensModel(pbrtDatStrings[index], index, $('fov70').checked ? fovFocalLength(MC_FOV_DEG) : 0, $('ch5').checked ? 5 : 3, $('abbe').checked);
+    const config = fitConfig(index), roi = fitRoiMm();
+    const cacheKey = JSON.stringify(config) === DEFAULT_FIT_JSON ? DEFAULT_FIT_JSON : null;   // only the default configuration is cached
+    const cached = cacheKey ? await fitCacheLoad(cacheKey, roi) : null;
+    const model = buildLensModel(pbrtDatStrings[index], index, config.fov70 ? fovFocalLength(MC_FOV_DEG) : 0, config.ch5 ? 5 : 3, config.abbe);
     selectCoating(model);
-    setFitProgress(0, 'Searching ghost zones');
-    await new Promise(r => setTimeout(r));
-    await fitGhostPolynomials(model, (done, total, what) => {
-      if (what === 'zone') setFitProgress(ZONE_SHARE * done / total, `Searching zone ${done}/${total}`);
-      else setFitProgress(ZONE_SHARE + (1 - ZONE_SHARE) * (done - 1) / total, `Fitting ghost ${done}/${total}`);
-      $('info').textContent = `Fitting ${label}\n` + (what === 'zone' ? `searching zone ${done}/${total}` : `ghost ${done}/${total}`);
-    }, { roi: fitRadiusMm(), zones: zoneOptions() });
-    setFitProgress(1, 'Uploading');
+    if (cached && applyCachedFit(model, cached)) {
+      model.fitCached = true;
+    } else {
+      await showFitProgress(`Fitting ${label}`);
+      setFitProgress(0, 'Searching ghost zones');
+      await new Promise(r => setTimeout(r));
+      await fitGhostPolynomials(model, (done, total, what) => {
+        if (what === 'zone') setFitProgress(ZONE_SHARE * done / total, `Searching zone ${done}/${total}`);
+        else setFitProgress(ZONE_SHARE + (1 - ZONE_SHARE) * (done - 1) / total, `Fitting ghost ${done}/${total}`);
+        $('info').textContent = `Fitting ${label}\n` + (what === 'zone' ? `searching zone ${done}/${total}` : `ghost ${done}/${total}`);
+      }, { roi: fitRadiusMm(), zones: zoneOptions() });
+      setFitProgress(1, 'Uploading');
+      if (cacheKey) fitCacheSave(cacheKey, model);   // in the background
+    }
     fullModel = model;
     lensIndex = index;
+    appliedFit = config;
     $('lensSel').value = index;
     syncZoneInputs(model);
     configureSlidersForLens(model);
@@ -391,12 +437,13 @@ async function loadLens(index) {
     $('lensSel').value = lensIndex;
     isBusy = !fullModel;
     setFitControlsDisabled(false);
+    updateRefitButton();
     return;
   }
   hideFitProgress();
   setFitControlsDisabled(false);
   isBusy = false;
-  if (needsRefit()) loadLens(lensIndex);
+  updateRefitButton();
 }
 
 // ---------------------------------------------------------------------------
@@ -575,7 +622,7 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
 // Everything that changes the flare image (display-only settings are excluded).
 function stateSignature(ghostKey) {
   const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'spx', 'gres', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
-  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), $('adapt').checked, lensIndex, $('coat').value, ghostKey]);
+  return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), $('adapt').checked, lensIndex, appliedFit ? appliedFit.coat : '', ghostKey]);
 }
 
 function renderFrame() {
@@ -636,7 +683,7 @@ function renderFrame() {
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
       `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / 3 / Math.max(frame.count, 1) / 1024).toFixed(0)}k samples per ghost and channel on average\n` +
-      `${fps} fps · fit took ${(M.fitMs / 1000).toFixed(1)} s` +
+      `${fps} fps · ` + (M.fitCached ? `fit from cache (took ${(M.fitMs / 1000).toFixed(1)} s)` : `fit took ${(M.fitMs / 1000).toFixed(1)} s`) +
       (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
     lastFpsTime = now;
   }
@@ -684,31 +731,27 @@ $('bench').onclick = async () => {
 // ---------------------------------------------------------------------------
 $('lensSel').innerHTML = pbrtDatStrings.map((t, i) => `<option value="${i}">${lensLabel(t, i)}</option>`).join('');
 $('lensSel').value = DEFAULT_LENS;
-$('lensSel').onchange = () => loadLens(getVal('lensSel'));
-// Coating selector: the designs of optics.js, then a custom stack. The coating is baked into the fit: any change refits.
+// Changing the lens or any setting that is baked into the fit does not refit by itself: the Refit button applies them all
+// (the button follows the controls, see updateRefitButton)
+// Coating selector: the designs of optics.js, then a custom stack
 $('coat').insertAdjacentHTML('beforeend', Object.entries(COAT_DESIGNS).map(([key, d]) => `<option value="${key}">${d.name}</option>`).join('') +
   '<option value="custom">Custom stack (index:quarter waves, air side first)</option>');
 $('coat').value = 'single';
 const showCustomCoating = () => { $('coatCustom').hidden = $('coat').value !== 'custom'; };
-$('coat').onchange = () => { showCustomCoating(); if (!isBusy) tryRefitCoating(); };
-$('coatCustom').onchange = () => { if (!isBusy && $('coat').value === 'custom') tryRefitCoating(); };
-function tryRefitCoating() {
+showCustomCoating();
+$('coat').addEventListener('change', showCustomCoating);
+$('zauto').addEventListener('change', () => { ['zmax', 'zcount'].forEach(id => { $(id).disabled = isBusy || $('zauto').checked; }); });
+$('settings').addEventListener('change', updateRefitButton);
+$('settings').addEventListener('input', updateRefitButton);
+$('refit').onclick = () => {
+  if (isBusy) return;
   if ($('coat').value === 'custom') {
     try { parseCoatingLayers($('coatCustom').value); } catch (e) { $('info').dataset.b = '\nCustom coating not applied: ' + e.message; return; }
   }
   $('info').dataset.b = '';
-  loadLens(lensIndex);
-}
-showCustomCoating();
-// The zone layout is baked into the fit too: any change refits
-// The lens scale is baked into the fit too
-$('fov70').onchange = $('ch5').onchange = $('abbe').onchange = () => { if (!isBusy) loadLens(lensIndex); };
-$('zauto').onchange = () => {
-  if (isBusy) return;
-  ['zmax', 'zcount'].forEach(id => { $(id).disabled = $('zauto').checked; });
-  if ($('zauto').checked) loadLens(lensIndex);   // switching to manual only unlocks the fields: the fit changes once a value does
+  loadLens(getVal('lensSel'));
 };
-$('zmax').onchange = $('zcount').onchange = () => { if (!isBusy && !$('zauto').checked) loadLens(lensIndex); };
+
 // Adds lens texts (PBRT rows) to the Lens list; a lens that is already in it is not added twice. Returns the indices.
 function addLenses(texts) {
   return texts.map(pbrt => {

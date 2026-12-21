@@ -21,6 +21,7 @@
           <option value="3" selected>Sparse ray grid, polynomial vertices</option>
         </select></label>
       <label>Lens<select id="lensSel"></select></label>
+      <button id="refit" disabled title="The lens, 70° scaling, Abbe numbers, wavelengths, coating and zone settings are baked into the fit. Changing them does not refit by itself: this button applies all pending changes at once.">Refit (nothing to apply)</button>
       <label
         title="A .dat file (radius thickness N aperture [Abbe number]), a .fx file, or a LensVisualizer lens data file (*.data.ts, one lens per zoom station)">Load
         lens file (.dat, .fx, .data.ts)<input type="file" id="lensFile" accept=".dat,.fx,.txt,.ts"></label>
@@ -31,12 +32,12 @@
       <button id="catBrowse" hidden title="Search lens prescriptions by brand, focal length, patent year, mount and format, and add one to the Lens list">Browse lens catalog</button>
       <div class="row">
         <label
-          title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Will refit when changed"><input
+          title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Needs a refit (button below the Lens list)"><input
             type="checkbox" id="fov70" checked> Scale lens to 70° FOV (25.7 mm)</label>
       </div>
       <div class="row">
         <label
-          title="Use the Abbe numbers of the lens file (5th column of a lens row, or the vno column of a .fx file) for the dispersion of each glass; elements without one keep the default dispersion (Abbe number 49.5). Will refit when changed"><input
+          title="Use the Abbe numbers of the lens file (5th column of a lens row, or the vno column of a .fx file) for the dispersion of each glass; elements without one keep the default dispersion (Abbe number 49.5). Needs a refit (button below the Lens list)"><input
             type="checkbox" id="abbe" checked> Use Abbe numbers (where given)</label>
       </div>
       <label>Iris blades<select id="blades">
@@ -47,7 +48,7 @@
           <option value="10" selected>10</option>
         </select></label>
       <label
-        title="Lens coating. Uses the transfer matrix method for multilayer stacks. Will refit when changed.">Coating<select
+        title="Lens coating. Uses the transfer matrix method for multilayer stacks. Needs a refit (button below the Lens list).">Coating<select
           id="coat">
           <option value="flat">None (flat 15% of the Fresnel reflectance)</option>
           <option value="single" selected>Single quarter-wave layer (analytic)</option>
@@ -101,14 +102,14 @@
       </div>
       <div class="row">
         <label
-          title="Trace five wavelengths (620, 570, 530, 497, 470 nm) instead of rgb. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 frame time. Will refit when changed"><input
+          title="Trace five wavelengths (620, 570, 530, 497, 470 nm) instead of rgb. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 frame time. Needs a refit (button below the Lens list)"><input
             type="checkbox" id="ch5"> 5 wavelengths (instead of R, G, B)</label>
       </div>
       <input type="text" id="coatCustom" value="1.38:1, 2.05:2, 1.65:1" hidden spellcheck="false"
         title="Layers from air to glass. refractive index : optical thickness in quarter waves of the design wavelength (~550 nm), separated by commas. Example: 1.38:1, 2.05:2, 1.65:1">
       <div class="row">
         <label
-          title="Fit the angular range of the light directions to the lens until no ghosts reach the sensor. Otherwise manually set the range and the number of zones. Will refit when changed."><input
+          title="Fit the angular range of the light directions to the lens until no ghosts reach the sensor. Otherwise manually set the range and the number of zones. Needs a refit (button below the Lens list)."><input
             type="checkbox" id="zauto" checked> Auto zone range</label>
       </div>
       <div class="row">
@@ -183,6 +184,7 @@
   <script src="src/lensData.js"></script>
   <script src="src/coating.js"></script>
   <script src="src/polyFit.js"></script>
+  <script src="src/fitCache.js"></script>
   <script src="src/shaders.js"></script>
   <script src="src/render.js"></script>
   <script src="src/exportFit.js"></script>

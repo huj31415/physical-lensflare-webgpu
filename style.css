@@ -108,6 +108,25 @@ canvas {
   cursor: pointer
 }
 
+/* Stays in view while the settings scroll; highlighted when there are changes to apply */
+#ui #refit {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel)
+}
+
+#ui #refit:disabled {
+  opacity: .55;
+  cursor: default
+}
+
+#ui #refit.pending {
+  border-color: var(--acc);
+  color: var(--acc);
+  font-weight: 600
+}
+
 .row {
   display: flex;
   gap: 10px;
