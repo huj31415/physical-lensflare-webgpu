@@ -125,6 +125,7 @@ let width = 0, height = 0, pixelScale = 1;
 let gScale = 1, gw = 0, gh = 0;     // ghost buffer: gScale image pixels per ghost pixel, gw x gh ghost pixels
 let accBuffers = [], histBuffers = [], dummyTarget, dummyView;
 let tileCountBuffer, tileOffsetBuffer, tileListBuffer, numTiles = 0;
+let gatherArgsBuffer;         // indirect dispatch size of the gather pass, copied from tileOffsetBuffer
 let lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer, vertBuffer;
 let computeBindGroups = [], hwBindGroups = [], binBindGroups = [], renderBindGroup;
 
@@ -198,7 +199,8 @@ function resize() {
   [tileCountBuffer, tileOffsetBuffer].forEach(b => b && b.destroy());
   numTiles = Math.ceil(width / GATHER_TILE) * Math.ceil(height / GATHER_TILE);
   tileCountBuffer = device.createBuffer({ size: numTiles * 8 + 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  tileOffsetBuffer = device.createBuffer({ size: (numTiles + 1) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  // ... then the gather's dispatch size and its work items: at most one per tile plus one per full chunk (binScan)
+  tileOffsetBuffer = device.createBuffer({ size: (numTiles + 1 + GATHER_ARGS + numTiles + TILE_LIST_CAP / GATHER_CHUNK) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
 
   accFrames = 0;
   rebuildBindGroups();
@@ -575,7 +577,8 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
     const pass = encoder.beginComputePass(desc);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, groups[bufIdx], groups === binBindGroups ? [slot * PARAM_STRIDE, level * 256] : [slot * PARAM_STRIDE]);
-    pass.dispatchWorkgroups(gx, gy);
+    if (gx === null) pass.dispatchWorkgroupsIndirect(gatherArgsBuffer, 0);
+    else pass.dispatchWorkgroups(gx, gy);
     pass.end();
   };
   const dispatch = (pipeline, threads, slot, groups, level) => {
@@ -604,12 +607,14 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
           if (singlePass) {
             dispatchGroups(pyramidPipeline, n * M.NCH, 1, k, binBindGroups);   // one workgroup per grid: all levels, then the cell flags
           }
-          // Gather: build records and count per tile -> prefix sum -> fill -> one workgroup per tile
+          // Gather: build records and count per tile -> prefix sum -> fill -> one workgroup per tile and chunk of its list
           encoder.clearBuffer(tileCountBuffer);
           dispatch(primBuildPipeline, numTris, k, binBindGroups);
           dispatchGroups(binScanPipeline, 1, 1, k, binBindGroups);
           dispatch(binFillPipeline, numTris, k, binBindGroups);
-          dispatchGroups(gatherPipeline, Math.ceil(gw / GATHER_TILE), Math.ceil(gh / GATHER_TILE), k, binBindGroups);
+          const tiles = Math.ceil(gw / GATHER_TILE) * Math.ceil(gh / GATHER_TILE);
+          encoder.copyBufferToBuffer(tileOffsetBuffer, (tiles + 1) * 4, gatherArgsBuffer, 0, GATHER_ARGS * 4);
+          dispatchGroups(gatherPipeline, null, null, k, binBindGroups);   // indirect
         }
       }
     } else {
@@ -893,6 +898,7 @@ $('exportFit').onclick = () => {
     [binScanPipeline, binFillPipeline, gatherPipeline, pyramidPipeline, primBuildPipeline] = ['binScan', 'binFill', 'gather', 'pyramid', 'primBuild'].map(entryPoint =>
       device.createComputePipeline({ label: entryPoint, layout: binLayout, compute: { module: computeModule, entryPoint } }));
     tileListBuffer = device.createBuffer({ size: TILE_LIST_CAP * 4, usage: GPUBufferUsage.STORAGE });
+    gatherArgsBuffer = device.createBuffer({ size: GATHER_ARGS * 4, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
     primBuffer = device.createBuffer({ size: PRIM_CAP * PRIM_BYTES, usage: GPUBufferUsage.STORAGE });
     levelUniform = device.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     for (let l = 0; l < 16; l++) device.queue.writeBuffer(levelUniform, l * 256, new Uint32Array([l, 0, 0, 0]));

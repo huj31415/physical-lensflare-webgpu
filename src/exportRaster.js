@@ -37,14 +37,19 @@ function flareRasterConfig(M, s) {
   const numTris = G * NC * N * N * 2;
   const primCap = Math.min(numTris, 1 << 18);
   const tileListCap = 1 << 22;
-  const ctlList = 1, ctlTC = 4 * Math.ceil((1 + G) / 4), ctlTO = ctlTC + 2 * maxTiles + 1;
-  const ctlSize = ctlTO + maxTiles + 1;
+  // work items of the gather: every tile has one (the image is written everywhere), a long list one per GATHER_CHUNK
+  const itemCap = maxTiles + Math.ceil(tileListCap / GATHER_CHUNK);
+  const partCap = 2048;   // chunks of split tiles whose partial sums can be stored; tiles beyond that are not split
+  const ctlList = 1, ctlArgs = 4 * Math.ceil((1 + G) / 4), ctlTC = ctlArgs + 8, ctlTO = ctlTC + 2 * maxTiles + 1;
+  const ctlPart = ctlTO + maxTiles + 1, ctlItems = ctlPart + maxTiles, ctlMerge = ctlItems + itemCap;
+  const ctlSize = ctlMerge + maxTiles;
   const buffers = [
-    ['FLARE_SSBO_CTL', 'ghost count, ghost list, tile counters, tile offsets (uint)', ctlSize * 4],
+    ['FLARE_SSBO_CTL', 'ghost count, ghost list, indirect dispatch sizes, tile counters, tile offsets, gather work items (uint)', ctlSize * 4],
     ['FLARE_SSBO_VERTS', 'grid vertices (5 vec4 each)', G * NC * (N + 1) ** 2 * VERT_VEC4 * 16],
     ['FLARE_SSBO_NODES', 'sun-blur energy pyramid (2 vec4 per node)', sun ? G * NC * flareNodesPerGrid(N) * 32 : 16],
     ['FLARE_SSBO_PRIMS', 'primitive records (12 vec4 each)', primCap * 12 * 16],
     ['FLARE_SSBO_TILES', 'primitive ids per tile (uint)', tileListCap * 4],
+    ['FLARE_SSBO_PARTS', 'partial sums of the tiles that several workgroups gather (256 vec4 per chunk)', partCap * GATHER_TILE * GATHER_TILE * 16],
   ];
   const passes = [
     ['cull', 'FLARE_PASS_CULL', [1, 1], 'pick the visible ghosts, clear the tile counters'],
@@ -57,9 +62,11 @@ function flareRasterConfig(M, s) {
     ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records, primitives per tile'],
     ['bin scan', 'FLARE_PASS_BINSCAN', [1, 1], 'prefix sum of the tile counts'],
     ['bin fill', 'FLARE_PASS_BINFILL', flareWg64(Math.min(numTris, primCap)), 'tile lists'],
-    ['gather', 'FLARE_PASS_GATHER', [Math.ceil(gW / GATHER_TILE), Math.ceil(gH / GATHER_TILE)], `one workgroup per 16 x 16 tile writes the flare image${div > 1 ? ` (1/${div} resolution)` : ''}`],
+    // indirect: [byte offset of the dispatch size in FLARE_SSBO_CTL]
+    ['gather', 'FLARE_PASS_GATHER', null, `one workgroup per 16 x 16 tile, several where the list is long, writes the flare image${div > 1 ? ` (1/${div} resolution)` : ''}`, ctlArgs * 4],
+    ['merge', 'FLARE_PASS_MERGE', null, 'adds up the tiles that several workgroups gathered', (ctlArgs + 4) * 4],
   );
-  return { N, G, sunMode, sun, traced: !!s.traced, maxW, maxH, div, upsample, maxTiles, numTris, primCap, tileListCap, ctlList, ctlTC, ctlTO, buffers, passes, s };
+  return { N, G, sunMode, sun, traced: !!s.traced, maxW, maxH, div, upsample, maxTiles, numTris, primCap, tileListCap, itemCap, partCap, ctlList, ctlArgs, ctlTC, ctlTO, ctlPart, ctlItems, ctlMerge, buffers, passes, s };
 }
 
 function flareRasterGlsl(M, cfg) {
@@ -72,8 +79,9 @@ function flareRasterGlsl(M, cfg) {
 //
 // Every frame, in order (a memory barrier between passes):
 //   cull -> vertices -> [pyramid: sun blur only] -> primitives (with tile
-//   counts) -> bin scan -> bin fill -> gather
-// gather writes every pixel of FLARE_IMAGE (rgba16f, screen size / FLARE_RES_DIV, rounded up): the
+//   counts) -> bin scan -> bin fill -> gather -> merge
+// gather and merge are indirect dispatches (indirect.<pass> in shaders.properties): bin scan writes their sizes.
+// They write every pixel of FLARE_IMAGE (rgba16f, screen size / FLARE_RES_DIV, rounded up): the
 // flare in linear units per screen pixel, already multiplied by FLARE_INTENSITY and the horizon
 // fade. Read it with flareUpsample() (flare_upsample.glsl) when FLARE_RES_DIV > 1. The lab displays
 // 1 - exp(-(scene + flare)); add it to your HDR colour before tonemapping.
@@ -93,8 +101,14 @@ function flareRasterGlsl(M, cfg) {
 #define FLARE_PRIM_CAP ${cfg.primCap}u
 #define FLARE_TILE_LIST_CAP ${cfg.tileListCap}u
 #define FLARE_CTL_LIST ${cfg.ctlList}u
+#define FLARE_CTL_ARGS ${cfg.ctlArgs}u        // workgroups of the gather (3 uints, 1 unused) and of the merge (3)
 #define FLARE_CTL_TC ${cfg.ctlTC}u
 #define FLARE_CTL_TO ${cfg.ctlTO}u
+#define FLARE_CTL_PART ${cfg.ctlPart}u      // per tile: first slot of its partial sums (FLARE_NONE: not split)
+#define FLARE_CTL_ITEMS ${cfg.ctlItems}u     // gather work items: tile | chunk << 16
+#define FLARE_CTL_MERGE ${cfg.ctlMerge}u     // merge work items: the split tiles
+#define FLARE_ITEM_CAP ${cfg.itemCap}u
+#define FLARE_PART_CAP ${cfg.partCap}u
 #define FLARE_COAT_MODE ${M.coatMode | 0}            // coating model the fit was made with (2 = multilayer table, 1 = single thin film, 0 = flat factor)
 
 // ---- Free to change
@@ -127,6 +141,7 @@ layout(std430, binding = FLARE_SSBO_VERTS) buffer FlareVertBuffer { vec4 verts[]
 layout(std430, binding = FLARE_SSBO_NODES) FLARE_COHERENT buffer FlareNodeBuffer { vec4 nodes[]; };
 layout(std430, binding = FLARE_SSBO_PRIMS) buffer FlarePrimBuffer { vec4 prims[]; };
 layout(std430, binding = FLARE_SSBO_TILES) buffer FlareTileBuffer { uint tileList[]; };
+layout(std430, binding = FLARE_SSBO_PARTS) buffer FlarePartBuffer { vec4 parts[]; };
 
 uniform vec3 sunPosition;        // view space
 uniform vec3 upPosition;         // view space
@@ -138,6 +153,10 @@ uniform float viewHeight;
 
 const uint TILE = 16u;
 const uint GATHER_BATCH = 64u;
+// Primitives per gather workgroup (a multiple of GATHER_BATCH). Small ghosts pile up thousands of primitives in a
+// few tiles; a single workgroup would work through such a list alone while the rest of the GPU waits.
+const uint GATHER_CHUNK = ${GATHER_CHUNK}u;
+const uint FLARE_NONE = 0xFFFFFFFFu;
 const uint TRI_VEC4 = 12u;
 const uint VERT_VEC4 = ${VERT_VEC4}u;
 const float SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (smaller: more triangles blurred as a whole)
@@ -955,6 +974,9 @@ layout(local_size_x = 256) in;
 void main() {
   flareSetup();
   uint li = gl_LocalInvocationIndex;
+  if (li < 8u) {
+    ctl[FLARE_CTL_ARGS + li] = (li & 3u) == 0u ? 0u : 1u;   // nothing to dispatch until bin scan has run
+  }
   if (!screenOK()) {
     if (li == 0u) {
       ctl[0] = 0u;
@@ -1351,9 +1373,16 @@ void main() {
 #endif
 
 #ifdef FLARE_PASS_BINSCAN
-// Exclusive prefix sum of the tile counts (one workgroup)
+// Exclusive prefix sum of the tile counts, and the work items of the gather and the merge (one workgroup)
 layout(local_size_x = 256) in;
-shared uint sScan[256];
+shared uvec4 sScan[256];   // primitives, gather items, partial-sum slots, split tiles
+
+uvec4 binSizes(uint tile) {
+  uint n = ctl[FLARE_CTL_TC + tile];
+  uint chunks = max((n + GATHER_CHUNK - 1u) / GATHER_CHUNK, 1u);
+  return uvec4(n, chunks, chunks > 1u ? chunks : 0u, chunks > 1u ? 1u : 0u);
+}
+
 void main() {
   flareSetup();
   if (!screenOK()) {
@@ -1365,14 +1394,14 @@ void main() {
   uint per = (T + 255u) / 256u;
   uint s0 = min(li * per, T);
   uint s1 = min(s0 + per, T);
-  uint sum = 0u;
+  uvec4 sum = uvec4(0u);
   for (uint i = s0; i < s1; i++) {
-    sum += ctl[FLARE_CTL_TC + i];
+    sum += binSizes(i);
   }
   sScan[li] = sum;
   WG_BARRIER
   for (uint off = 1u; off < 256u; off <<= 1u) {
-    uint v = sScan[li];
+    uvec4 v = sScan[li];
     if (li >= off) {
       v += sScan[li - off];
     }
@@ -1380,13 +1409,25 @@ void main() {
     sScan[li] = v;
     WG_BARRIER
   }
-  uint run = li > 0u ? sScan[li - 1u] : 0u;
+  uvec4 run = li > 0u ? sScan[li - 1u] : uvec4(0u);
   for (uint i = s0; i < s1; i++) {
-    ctl[FLARE_CTL_TO + i] = run;
-    run += ctl[FLARE_CTL_TC + i];
+    uvec4 n = binSizes(i);
+    // no room for the partial sums: one workgroup does the whole tile, its other items are empty
+    bool split = n.w > 0u && run.z + n.z <= FLARE_PART_CAP;
+    ctl[FLARE_CTL_TO + i] = run.x;
+    ctl[FLARE_CTL_PART + i] = split ? run.z : FLARE_NONE;
+    for (uint k = 0u; k < n.y && run.y + k < FLARE_ITEM_CAP; k++) {
+      ctl[FLARE_CTL_ITEMS + run.y + k] = k == 0u || split ? i | (k << 16u) : FLARE_NONE;
+    }
+    if (n.w > 0u) {
+      ctl[FLARE_CTL_MERGE + run.w] = split ? i : FLARE_NONE;
+    }
+    run += n;
   }
   if (li == 255u) {
-    ctl[FLARE_CTL_TO + T] = sScan[255];
+    ctl[FLARE_CTL_TO + T] = sScan[255].x;
+    ctl[FLARE_CTL_ARGS] = min(sScan[255].y, min(FLARE_ITEM_CAP, 65535u));
+    ctl[FLARE_CTL_ARGS + 4u] = min(sScan[255].w, 65535u);
   }
 }
 #endif
@@ -1423,12 +1464,12 @@ void main() {
 #endif
 
 #ifdef FLARE_PASS_GATHER
-// One workgroup per 16 x 16 tile, one thread per pixel
+// One workgroup per 16 x 16 tile and chunk of its list, one thread per pixel
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(rgba16f) uniform writeonly image2D FLARE_IMAGE;
 
 shared vec4 sTri[768];        // GATHER_BATCH * TRI_VEC4
-shared uvec2 sRange;
+shared uvec4 sRange;           // list positions [x, y) of the chunk, tile (FLARE_NONE: no work), slot of its partial sums
 shared uint sPlane[9];        // f32 bits; per channel: value at the tile centre, d/dx, d/dy
 shared vec4 sLat[25];
 shared uint sCoarseN;
@@ -1464,79 +1505,78 @@ void planeAdd(uint i, float v) {
   }
 }
 
-// Fraction of the unit disk {u} on the side n.u <= d of a line
-float diskFraction(float d, vec2 n) {
-  float len = length(n);
-  if (len < 1.0e-6) {
-    return d >= 0.0 ? 1.0 : 0.0;
+// Fraction of the sun disk for which the pixel is covered and passes the clipping. Every blurred
+// constraint is a half-plane n . u <= d; those that always hold (d >= |n|) are dropped, one that
+// never holds gives 0. The rest (at most 5: three edges, rho, iris) cut a convex region out of the
+// unit disk, whose area comes from its boundary (Green's theorem), exactly:
+//  * every line contributes the chord the disk and the other lines leave of it: d x its length;
+//  * the arcs contribute their angles, which are the angles of the chord ends (start - end), summed.
+//    The ends are multiplied as complex numbers instead, so one atan2 gives the whole sum. A corner
+//    of two lines is the end of one chord and the start of the other and cancels, so it does not
+//    matter on which side of the circle rounding puts it.
+// No arrays and no loops over them: dynamically indexed private arrays are what made this slow.
+struct DiskCut {
+  float area;    // twice the area below the chords
+  vec2 z;        // product of the chord starts and the conjugates of the chord ends
+  bool open;     // some chord ends on the circle: the boundary has arcs
+};
+
+// Line n . u <= d (|n| = 1; d >= 1: unused), cut by the other four lines (ox, oy) . u <= od
+void addChord(inout DiskCut r, vec2 n, float d, vec4 ox, vec4 oy, vec4 od) {
+  if (d >= 1.0) {
+    return;
   }
-  float x = clamp(d / len, -1.0, 1.0);
-  return 1.0 - (acos(x) - x * sqrt(1.0 - x * x)) * 0.318309886;
+  // points on the line: n d + (-n.y, n.x) t, the region is on the left
+  float h = sqrt(max(1.0 - d * d, 0.0));
+  vec4 slope = n.x * oy - n.y * ox;
+  vec4 q = od - (ox * n.x + oy * n.y) * d;
+  bvec4 para = lessThan(abs(slope), vec4(1.0e-6));
+  // a parallel line only decides whether anything is left; it limits t to +-4 (or to nothing)
+  vec4 t = q / mix(slope, vec4(1.0), para);
+  if (any(lessThan(mix(vec4(0.0), q, para), vec4(0.0)))) {
+    return;
+  }
+  vec4 hi4 = mix(mix(vec4(4.0), t, greaterThan(slope, vec4(0.0))), vec4(4.0), para);
+  vec4 lo4 = mix(mix(vec4(-4.0), t, lessThan(slope, vec4(0.0))), vec4(-4.0), para);
+  float hi = min(min(hi4.x, hi4.y), min(hi4.z, hi4.w));
+  float lo = max(max(lo4.x, lo4.y), max(lo4.z, lo4.w));
+  float t0 = max(-h, lo);
+  float t1 = min(h, hi);
+  if (t1 <= t0) {
+    return;
+  }
+  r.area += d * (t1 - t0);
+  r.open = r.open || lo <= -h || hi >= h;
+  vec2 p0 = n * d + vec2(-n.y, n.x) * t0;
+  vec2 p1 = n * d + vec2(-n.y, n.x) * t1;
+  vec2 e = vec2(dot(p0, p1), p0.y * p1.x - p0.x * p1.y);
+  if (dot(e, e) > 1.0e-20) {   // (a corner at the centre of the disk has no angle)
+    r.z = vec2(r.z.x * e.x - r.z.y * e.y, r.z.x * e.y + r.z.y * e.x);
+  }
 }
 
-// Signed area of (unit disk) n (triangle origin, a, b)
-float diskSector(vec2 a, vec2 b) {
-  return 0.5 * atan(a.x * b.y - a.y * b.x, dot(a, b));
-}
-
-float diskEdgeArea(vec2 a, vec2 b) {
-  vec2 d = b - a;
-  float A = dot(d, d);
-  if (A < 1.0e-12) {
-    return 0.0;
-  }
-  float B = dot(a, d);
-  float disc = B * B - A * (dot(a, a) - 1.0);
-  if (disc <= 0.0) {
-    return diskSector(a, b);
-  }
-  float sq = sqrt(disc);
-  float t1 = clamp((-B - sq) / A, 0.0, 1.0);
-  float t2 = clamp((-B + sq) / A, 0.0, 1.0);
-  vec2 p1 = a + d * t1;
-  vec2 p2 = a + d * t2;
-  // the arcs (atan) only where an end lies outside the disk
-  float area = 0.5 * (p1.x * p2.y - p1.y * p2.x);
-  if (t1 > 0.0) {
-    area += diskSector(a, p1);
-  }
-  if (t2 < 1.0) {
-    area += diskSector(p2, b);
-  }
-  return area;
-}
-
-// Fraction of the sun disk for which the pixel is covered and passes the clipping
-// The clipping half-planes {cK . u <= dK}, at most 5, are kept as a queue in scalars (dynamic indexing
-// of a local array, or of a struct, goes through memory): PUSH_PLANE appends at position na,
-// POP_PLANE drops the first
-#define PUSH_PLANE(NN, DD) if (na == 0u) { c0 = NN; d0 = DD; } else if (na == 1u) { c1 = NN; d1 = DD; } else if (na == 2u) { c2 = NN; d2 = DD; } else if (na == 3u) { c3 = NN; d3 = DD; } else { c4 = NN; d4 = DD; } na++;
-#define POP_PLANE c0 = c1; c1 = c2; c2 = c3; c3 = c4; d0 = d1; d1 = d2; d2 = d3; d3 = d4;
-
-float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apUy, bool translated, bool clipFree) {
-  vec2 c0 = vec2(0.0), c1 = vec2(0.0), c2 = vec2(0.0), c3 = vec2(0.0), c4 = vec2(0.0);
-  float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0;
-  uint na = 0u;
-  vec2 Ws[3] = vec2[3](r7.xy, r7.zw, -r7.xy - r7.zw);
-  // m > 0 where a plane is needed: shared edges were rejected by w >= 0 already
-  if (w.x < m.x) {
-    PUSH_PLANE(Ws[0], w.x)
-  }
-  if (w.y < m.y) {
-    PUSH_PLANE(Ws[1], w.y)
-  }
-  if (w.z < m.z) {
-    PUSH_PLANE(Ws[2], w.z)
-  }
-  uint ne = na;
+// w, m: edge functions at the pixel and their reach |Wj|; r7: Wj0, Wj1; rho, ap and their u-derivatives
+float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apUy, bool clipFree) {
+  // m > 0 where w < m: shared edges were rejected by w >= 0 already
+  bvec3 cut = lessThan(w, m);
+  vec3 im = mix(vec3(0.0), 1.0 / max(m, vec3(1.0e-20)), cut);
+  vec2 n0 = r7.xy * im.x;
+  vec2 n1 = r7.zw * im.y;
+  vec2 n2 = -(r7.xy + r7.zw) * im.z;
+  vec3 de = mix(vec3(2.0), w * im, cut);
+  vec2 n3 = vec2(0.0);
+  vec2 n4 = vec2(0.0);
+  vec2 dc = vec2(2.0);
   if (!clipFree) {
     float rl = length(r8.xy);
     if (1.0 - rho <= -rl) {
       return 0.0;
     }
     if (1.0 - rho < rl) {
-      PUSH_PLANE(r8.xy, 1.0 - rho)
+      n3 = r8.xy / rl;
+      dc.x = (1.0 - rho) / rl;
     }
+    // g(ap + apU u) ~ g + grad . (apU u) >= 0  <=>  -(apU^T grad) . u <= g
     vec3 g = irisSdf(ap);
     vec2 irisN = -(g.y * r8.zw + g.z * apUy);
     float il = length(irisN);
@@ -1544,82 +1584,34 @@ float sunCoverage(vec3 w, vec3 m, vec4 r7, float rho, vec2 ap, vec4 r8, vec2 apU
       return 0.0;
     }
     if (g.x < il) {
-      PUSH_PLANE(irisN, g.x)
+      n4 = irisN / il;
+      dc.y = g.x / il;
     }
   }
-  if (na == 0u) {
+  float dMin = min(min(de.x, min(de.y, de.z)), min(dc.x, dc.y));
+  if (dMin >= 1.0) {
     return 1.0;
   }
-  if (na == 1u) {
-    return diskFraction(d0, c0);
+  DiskCut r = DiskCut(0.0, vec2(1.0, 0.0), false);
+  addChord(r, n0, de.x, vec4(n1.x, n2.x, n3.x, n4.x), vec4(n1.y, n2.y, n3.y, n4.y), vec4(de.yz, dc));
+  addChord(r, n1, de.y, vec4(n0.x, n2.x, n3.x, n4.x), vec4(n0.y, n2.y, n3.y, n4.y), vec4(de.xz, dc));
+  addChord(r, n2, de.z, vec4(n0.x, n1.x, n3.x, n4.x), vec4(n0.y, n1.y, n3.y, n4.y), vec4(de.xy, dc));
+  if (!clipFree) {
+    addChord(r, n3, dc.x, vec4(n0.x, n1.x, n2.x, n4.x), vec4(n0.y, n1.y, n2.y, n4.y), vec4(de, dc.y));
+    addChord(r, n4, dc.y, vec4(n0.x, n1.x, n2.x, n3.x), vec4(n0.y, n1.y, n2.y, n3.y), vec4(de, dc.x));
   }
-  vec2 poly[24];   // two halves: the clipper reads one and writes the other
-  uint n = 4u;
-  uint k0 = 0u;
-  uint src = 0u;
-  float det = Ws[1].x * Ws[2].y - Ws[1].y * Ws[2].x;
-  if (translated && ne >= 2u && abs(det) > 1.0e-8) {
-    vec2 v0 = vec2(w.y * Ws[2].y - w.z * Ws[1].y, Ws[1].x * w.z - Ws[2].x * w.y) / det;
-    vec2 v1 = vec2(w.z * Ws[0].y - w.x * Ws[2].y, Ws[2].x * w.x - Ws[0].x * w.z) / det;
-    vec2 v2 = vec2(w.x * Ws[1].y - w.y * Ws[0].y, Ws[0].x * w.y - Ws[1].x * w.x) / det;
-    if (na == ne) {
-      float a = diskEdgeArea(v0, v1) + diskEdgeArea(v1, v2) + diskEdgeArea(v2, v0);
-      return clamp(abs(a) * 0.318309886, 0.0, 1.0);
+  // atan knows the arcs modulo 2 pi. Lines that all miss the inner 0.95 leave more than half the circle;
+  // any other set leaves at least 0.6 rad less than all of it, so a small negative sum is a rounded 0.
+  float arc = 0.0;
+  if (r.open) {
+    arc = atan(r.z.y, r.z.x);
+    if (dMin >= 0.95) {
+      arc += arc < 3.0 ? 6.2831853 : 0.0;
+    } else if (arc < 0.0) {
+      arc = arc > -0.4 ? 0.0 : arc + 6.2831853;
     }
-    poly[0] = v0;
-    poly[1] = v1;
-    poly[2] = v2;
-    n = 3u;
-    k0 = ne;
-  } else {
-    poly[0] = vec2(-1.0, -1.0);
-    poly[1] = vec2(1.0, -1.0);
-    poly[2] = vec2(1.0, 1.0);
-    poly[3] = vec2(-1.0, 1.0);
   }
-  for (uint s = 0u; s < k0; s++) {   // the triangle already satisfies its own planes
-    POP_PLANE
-  }
-  for (uint k = k0; k < na; k++) {
-    // keep the part with c0 . u <= d0 (Sutherland-Hodgman), then drop that plane
-    vec2 nrm = c0;
-    float d = d0;
-    POP_PLANE
-    if (n == 0u || dot(nrm, nrm) < 1.0e-12) {
-      if (d < 0.0) {
-        n = 0u;
-      }
-      continue;
-    }
-    uint dst = 12u - src;
-    uint m = 0u;
-    vec2 a = poly[src];
-    float da = dot(nrm, a) - d;
-    vec2 a0 = a;
-    float da0 = da;
-    for (uint i = 0u; i < n; i++) {
-      bool last = i + 1u >= n;   // the last edge closes on the first vertex (no modulo)
-      vec2 b = last ? a0 : poly[src + i + 1u];
-      float db = last ? da0 : dot(nrm, b) - d;
-      if (da <= 0.0) {
-        poly[dst + m] = a;
-        m++;
-      }
-      if ((da <= 0.0) != (db <= 0.0)) {
-        poly[dst + m] = a + (b - a) * (da / (da - db));
-        m++;
-      }
-      a = b;
-      da = db;
-    }
-    src = dst;
-    n = m;
-  }
-  float area = 0.0;
-  for (uint i = 0u; i < n; i++) {
-    area += diskEdgeArea(poly[src + i], i + 1u < n ? poly[src + i + 1u] : poly[src]);
-  }
-  return clamp(abs(area) * 0.318309886, 0.0, 1.0);
+  return clamp((r.area + arc) * 0.159154943, 0.0, 1.0);
 }
 
 // Energy of primitive k into the pixel centred at p
@@ -1704,7 +1696,7 @@ float shadeTri(uint k, vec2 p) {
   // density at the pixel clamped into the triangle (no extrapolation beyond blurred edges)
   vec3 wc = max(w, vec3(0.0));
   float tauIn = dot(wc, sTri[o + 10u].xyz) / max(wc.x + wc.y + wc.z, 1.0e-6);
-  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, sTri[o + 7u], rho, ap, sTri[o + 8u], r9.xy, sTri[o + 11u].w > 0.0, clipFree);
+  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, sTri[o + 7u], rho, ap, sTri[o + 8u], r9.xy, clipFree);
 }
 
 // Whole-tile fast path: (channel, value at the tile centre, d/dx, d/dy) or channel -1
@@ -1805,15 +1797,23 @@ void storeRec(vec4 v, uint n, uint recLen, uint li, uint t) {
 void main() {
   flareSetup();
   uvec2 nt = numTiles();
-  uvec2 wid = gl_WorkGroupID.xy;
-  if (!screenOK() || wid.x >= nt.x || wid.y >= nt.y) {
-    return;   // the whole workgroup leaves together (dispatched for the largest screen)
-  }
   uvec2 lid = gl_LocalInvocationID.xy;
   uint li = gl_LocalInvocationIndex;
-  uint tile = wid.y * nt.x + wid.x;
   if (li == 0u) {
-    sRange = uvec2(min(ctl[FLARE_CTL_TO + tile], FLARE_TILE_LIST_CAP), min(ctl[FLARE_CTL_TO + tile + 1u], FLARE_TILE_LIST_CAP));
+    uint item = ctl[FLARE_CTL_ITEMS + gl_WorkGroupID.x];
+    sRange = uvec4(0u, 0u, FLARE_NONE, FLARE_NONE);
+    if (item != FLARE_NONE) {
+      uint tile = item & 0xFFFFu;
+      uint chunk = item >> 16u;
+      uint slot = ctl[FLARE_CTL_PART + tile];
+      uint first = ctl[FLARE_CTL_TO + tile] + chunk * GATHER_CHUNK;
+      uint last = ctl[FLARE_CTL_TO + tile + 1u];
+      if (slot != FLARE_NONE) {
+        last = min(last, first + GATHER_CHUNK);
+        slot += chunk;
+      }
+      sRange = uvec4(min(first, FLARE_TILE_LIST_CAP), min(last, FLARE_TILE_LIST_CAP), tile, slot);
+    }
   }
   if (li < 9u) {
     sPlane[li] = 0u;
@@ -1822,7 +1822,11 @@ void main() {
     sLatA[i] = 0u;
   }
   WG_BARRIER
-  uvec2 range = sRange;
+  uvec4 range = sRange;
+  if (range.z == FLARE_NONE) {
+    return;   // the whole workgroup leaves together
+  }
+  uvec2 wid = uvec2(range.z % nt.x, range.z / nt.x);
   vec2 tileLo = vec2(wid * TILE);
   vec2 tileHi = tileLo + vec2(float(TILE));
 
@@ -1981,9 +1985,36 @@ void main() {
   }
 
   // every pixel is written every frame (y up in the image, as the game's buffers)
-  if (inside) {
+  if (range.w != FLARE_NONE) {
+    parts[range.w * TILE * TILE + li] = vec4(col, 0.0);
+  } else if (inside) {
     imageStore(FLARE_IMAGE, ivec2(px.x, uint(fH) - 1u - px.y), vec4(col, 1.0));
   }
+}
+#endif
+
+#ifdef FLARE_PASS_MERGE
+// The tiles that several workgroups gathered: the sum of their partial sums
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba16f) uniform writeonly image2D FLARE_IMAGE;
+void main() {
+  flareSetup();
+  uvec2 nt = numTiles();
+  uint tile = ctl[FLARE_CTL_MERGE + gl_WorkGroupID.x];
+  if (tile == FLARE_NONE) {
+    return;
+  }
+  uvec2 px = uvec2(tile % nt.x, tile / nt.x) * TILE + gl_LocalInvocationID.xy;
+  if (px.x >= uint(fW) || px.y >= uint(fH)) {
+    return;
+  }
+  uint n = ctl[FLARE_CTL_TO + tile + 1u] - ctl[FLARE_CTL_TO + tile];
+  uint slot = ctl[FLARE_CTL_PART + tile];
+  vec3 col = vec3(0.0);
+  for (uint k = 0u; k * GATHER_CHUNK < n; k++) {
+    col += parts[(slot + k) * TILE * TILE + gl_LocalInvocationIndex].rgb;
+  }
+  imageStore(FLARE_IMAGE, ivec2(px.x, uint(fH) - 1u - px.y), vec4(col, 1.0));
 }
 #endif
 
@@ -2070,31 +2101,34 @@ vec3 flareUpsample(sampler2D tex, vec2 fragCoord, vec2 viewSize) {
 `;
 }
 
+const flarePassName = (program, i) => (i === 0 ? program : `${program}_${String.fromCharCode(96 + i)}`);
 function flareStubs(cfg, program = 'prepare') {
-  return cfg.passes.map(([label, def, [gx, gy], desc], i) => {
-    const file = i === 0 ? `${program}.csh` : `${program}_${String.fromCharCode(96 + i)}.csh`;
-    return [file, `#version 430
+  return cfg.passes.map(([label, def, groups, desc], i) => {
+    return [`${flarePassName(program, i)}.csh`, `#version 430
 // Lens flare pass ${i + 1}/${cfg.passes.length}: ${label} (${desc})
 #define ${def}
-const ivec3 workGroups = ivec3(${gx}, ${gy}, 1);
+${groups ? `const ivec3 workGroups = ivec3(${groups[0]}, ${groups[1]}, 1);` : `// indirect dispatch: needs the line indirect.${flarePassName(program, i)} in shaders.properties`}
 #include "/lib/flare/flare_raster.glsl"
 `];
   });
 }
 
-function flareProperties(cfg, texPath, tex) {
+function flareProperties(cfg, texPath, tex, program = 'prepare') {
   const type = tex.precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
   const fmt = tex.precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
   return `# Lens flare: merge into shaders.properties (Iris).
 # Model data (raw texture, NEAREST, read with texelFetch)
 customTexture.flareData = ${texPath} TEXTURE_2D ${fmt} ${tex.width} ${tex.height} RGBA ${type}
 
-# Flare image written by the gather pass, ${cfg.div > 1 ? `1/${cfg.div} of the screen size (read it with flareUpsample)` : 'screen size'}; read it as the sampler flareTex
+# Flare image written by the gather and merge passes, ${cfg.div > 1 ? `1/${cfg.div} of the screen size (read it with flareUpsample)` : 'screen size'}; read it as the sampler flareTex
 image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true ${1 / cfg.div} ${1 / cfg.div}
 
 # Storage buffers (bytes); the binding indices are the FLARE_SSBO_* defines in lib/flare/flare_raster.glsl
 ${cfg.buffers.map(([def, desc, bytes], i) => `# ${def}: ${desc}\nbufferObject.${i} = ${bytes}`).join('\n')}
-`;
+
+# Passes whose size bin scan computes: indirect.<pass> = <index of FLARE_SSBO_CTL> <byte offset>. REQUIRED: without these
+# lines the passes run with the wrong number of workgroups
+${cfg.passes.map(([, , , , offset], i) => (offset === undefined ? '' : `indirect.${flarePassName(program, i)} = 0 ${offset}\n`)).join('')}`;
 }
 
 function flareReadme(M, cfg, name, texPath) {
@@ -2114,7 +2148,9 @@ ${[
 ].map(([f, d]) => '  ' + f.padEnd(34) + d).join('\n')}
 
 Requirements
-  * Iris with compute shaders and storage buffers (OpenGL 4.3). OptiFine has no storage buffers.
+  * Iris with compute shaders, storage buffers and indirect dispatches (OpenGL 4.3). OptiFine has no storage buffers.
+  * The indirect.<pass> lines of flare_shaders.properties: the last two passes take their size from FLARE_SSBO_CTL.
+    Change them with the pass names, and with the index of FLARE_SSBO_CTL.
   * The passes must run in the order given, with a memory barrier between them (Iris runs a
     program's compute shaders in order: name.csh, name_a.csh, name_b.csh, ...). They are named
     for the prepare program; rename them for another composite-style program if prepare
@@ -2123,7 +2159,7 @@ Requirements
   * Screens up to ${cfg.maxW} x ${cfg.maxH}; above that the flare is skipped.
 
 Using the result
-  The gather pass writes the flare for the whole screen into flareImg (read it as flareTex
+  The gather and merge passes write the flare for the whole screen into flareImg (read it as flareTex
   in any later pass), y up like the game's buffers, in linear units already scaled by
   FLARE_INTENSITY and the horizon fade. ${cfg.div > 1 ? `The image has 1/${cfg.div} of the screen resolution
   (FLARE_RES_DIV; the flare is smooth, and the gather costs about ${cfg.div * cfg.div}x less); flareUpsample() reconstructs it

@@ -32,6 +32,12 @@ const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 // ---------------------------------------------------------------------------
 const VERT_VEC4 = 5;
 const GATHER_TILE = 16;       // gather rasterizer tile size (pixels per side = workgroup size)
+// Primitives per gather workgroup. Small ghosts pile up thousands of primitives in a few tiles; one workgroup per tile
+// would work through such a list alone while the rest of the GPU waits, so the lists are cut into chunks (a multiple of
+// the gather's batch of 64). binScan lists the (tile, chunk) pairs in tileOffset and writes the size of the indirect dispatch.
+const GATHER_CHUNK = 512;
+// words of tileOffset before the work items, after the T + 1 offsets: the indirect dispatch size
+const GATHER_ARGS = 3;
 const WGSL_COMMON = `
 struct Params {
   a: vec4f,
@@ -612,9 +618,9 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
 // ---- Tile-binned gather rasterizer for the sparse grid --------------------------
 // Each surviving triangle (or sun-blur splat) is built once into a compact record list
 // (primBuild); records are binned into TILE x TILE pixel tiles (primBuild counts -> binScan ->
-// binFill, with a triangle/tile overlap test); then one workgroup per tile and one thread per pixel
-// gathers the triangles of its tile from workgroup memory and writes its own pixel once
-// (no per-fragment atomics, no per-triangle pixel loops).
+// binFill, with a triangle/tile overlap test); then one workgroup per tile (several for a tile with a
+// long list, see GATHER_CHUNK) and one thread per pixel gathers the triangles of its tile from
+// workgroup memory and adds to its own pixel once (no per-fragment atomics, no per-triangle pixel loops).
 //
 // Triangle records are precomputed in pixel space: a bounding box for an early reject, the
 // barycentric edge planes and the planes of rho, tau and the aperture position, so a pixel
@@ -632,11 +638,12 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
 //    the ghost's caustic - or thinner than their blur) blur all three edges, a translation;
 //    their neighbours blur the shared edge too, so both sides move together. The clipping
 //    (rho <= 1, iris) is always blurred. For a sun offset u each blurred constraint is a
-//    half-plane in u; the coverage is the fraction of the unit disk inside all of them:
-//    one acos when a single constraint is active, otherwise the exact area of the clipped
-//    polygon inside the disk. Analytic, noise free, energy conserving.
+//    half-plane in u; the coverage is the fraction of the unit disk inside all of them, exactly
+//    (see sunCoverage). Analytic, noise free, energy conserving.
 const TILE = ${GATHER_TILE}u;
 const GATHER_BATCH = 64u;
+const GATHER_CHUNK = ${GATHER_CHUNK}u;
+const GATHER_ARGS = ${GATHER_ARGS}u;
 const TRI_VEC4 = 12u;
 const SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (a smaller value blurs more
                            // triangles as a whole: with the shared edges of the rest left sharp, 1.0 showed streaks where the blur is
@@ -646,7 +653,7 @@ const SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at 
 const SPLAT_RIM = ${SPLAT_RIM};     // splat soft-rim width, in point spacings (along the blur's minor axis)
 
 @group(0) @binding(9)  var<storage, read_write> tileCount: array<atomic<u32>>; // [0,T): triangles per tile, [T,2T): fill cursors
-@group(0) @binding(10) var<storage, read_write> tileOffset: array<u32>;        // exclusive prefix sum of the counts (T+1 entries)
+@group(0) @binding(10) var<storage, read_write> tileOffset: array<u32>;        // exclusive prefix sum of the counts (T+1 entries), gather dispatch size (3), gather work items (tile | chunk << 16)
 @group(0) @binding(11) var<storage, read_write> tileList: array<u32>;          // primitive ids grouped by tile (capacity P.h.x)
 @group(0) @binding(14) var<storage, read_write> prims: array<vec4f>;           // compacted primitive records (capacity P.h.z)
 
@@ -1502,8 +1509,13 @@ fn primBuild(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups)
   }
 }
 
-// ---- Entry: exclusive prefix sum of the tile counts (one workgroup) ---------------
-var<workgroup> sScan: array<u32, 256>;
+// ---- Entry: exclusive prefix sum of the tile counts and the gather's work items (one workgroup) ---------------
+var<workgroup> sScan: array<vec2u, 256>;   // (primitives, work items)
+
+fn binSizes(tile: u32) -> vec2u {
+  let n = atomicLoad(&tileCount[tile]);
+  return vec2u(n, (n + GATHER_CHUNK - 1u) / GATHER_CHUNK);
+}
 
 @compute @workgroup_size(256)
 fn binScan(@builtin(local_invocation_index) li: u32) {
@@ -1512,9 +1524,9 @@ fn binScan(@builtin(local_invocation_index) li: u32) {
   let per = (T + 255u) / 256u;
   let s0 = min(li * per, T);
   let s1 = min(s0 + per, T);
-  var sum = 0u;
+  var sum = vec2u(0u);
   for (var i = s0; i < s1; i++) {
-    sum += atomicLoad(&tileCount[i]);
+    sum += binSizes(i);
   }
   sScan[li] = sum;
   workgroupBarrier();
@@ -1527,16 +1539,25 @@ fn binScan(@builtin(local_invocation_index) li: u32) {
     sScan[li] = v;
     workgroupBarrier();
   }
-  var run = 0u;
+  let items = T + 1u + GATHER_ARGS;
+  let itemCap = min(arrayLength(&tileOffset) - items, 65535u);   // 65535: dispatch limit
+  var run = vec2u(0u);
   if (li > 0u) {
     run = sScan[li - 1u];
   }
   for (var i = s0; i < s1; i++) {
-    tileOffset[i] = run;
-    run += atomicLoad(&tileCount[i]);
+    let n = binSizes(i);
+    tileOffset[i] = run.x;
+    for (var k = 0u; k < n.y && run.y + k < itemCap; k++) {
+      tileOffset[items + run.y + k] = i | (k << 16u);
+    }
+    run += n;
   }
   if (li == 255u) {
-    tileOffset[T] = sScan[255];
+    tileOffset[T] = sScan[255].x;
+    tileOffset[T + 1u] = min(sScan[255].y, itemCap);
+    tileOffset[T + 2u] = 1u;
+    tileOffset[T + 3u] = 1u;
   }
 }
 
@@ -1567,16 +1588,6 @@ fn binFill(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
 }
 
 // ---- Analytic sun-disk coverage ---------------------------------------------------------
-// Fraction of the unit disk {u} on the side n.u <= d of a line (t = d / |n|)
-fn diskFraction(d: f32, n: vec2f) -> f32 {
-  let len = length(n);
-  if (len < 1.0e-6) {
-    return select(0.0, 1.0, d >= 0.0);
-  }
-  let x = clamp(d / len, -1.0, 1.0);
-  return 1.0 - (acos(x) - x * sqrt(1.0 - x * x)) * 0.318309886;
-}
-
 // Signed distance to the iris edge in aperture units (positive inside) and its gradient
 fn irisSdf(a: vec2f) -> vec3f {
   let r = max(length(a), 1.0e-6);
@@ -1591,77 +1602,78 @@ fn irisSdf(a: vec2f) -> vec3f {
   return vec3f(P.c.x * cos(0.5 * sector) - dot(a, n), -n);
 }
 
-// Coverage of the sun disk by "rho <= 1 and inside the iris" at (rho, ap) with u-derivatives
-fn clipCoverage(rho: f32, ap: vec2f, rhoU: vec2f, apUx: vec2f, apUy: vec2f) -> f32 {
-  let g = irisSdf(ap);
-  // g(ap + apU u) ~ g + grad . (apU u) >= 0  <=>  -(apU^T grad) . u <= g
-  let irisN = -(g.y * apUx + g.z * apUy);
-  return diskFraction(1.0 - rho, rhoU) * diskFraction(g.x, irisN);
+// Fraction of the sun disk for which the pixel is covered and passes the clipping. Every blurred
+// constraint is a half-plane n . u <= d; those that always hold (d >= |n|) are dropped, one that
+// never holds gives 0. The rest (at most 5: three edges, rho, iris) cut a convex region out of the
+// unit disk, whose area comes from its boundary (Green's theorem), exactly:
+//  * every line contributes the chord the disk and the other lines leave of it: d x its length;
+//  * the arcs contribute their angles, which are the angles of the chord ends (start - end), summed.
+//    The ends are multiplied as complex numbers instead, so one atan2 gives the whole sum. A corner
+//    of two lines is the end of one chord and the start of the other and cancels, so it does not
+//    matter on which side of the circle rounding puts it.
+// No arrays and no loops over them: dynamically indexed private arrays are what made this slow.
+struct DiskCut {
+  area: f32,     // twice the area below the chords
+  z: vec2f,      // product of the chord starts and the conjugates of the chord ends
+  open: bool,    // some chord ends on the circle: the boundary has arcs
 }
 
-// Signed area of (unit disk) n (triangle origin, a, b)
-fn diskSector(a: vec2f, b: vec2f) -> f32 {
-  return 0.5 * atan2(a.x * b.y - a.y * b.x, dot(a, b));
+// Line n . u <= d (|n| = 1; d >= 1: unused), cut by the other four lines (ox, oy) . u <= od
+fn addChord(r: ptr<function, DiskCut>, n: vec2f, d: f32, ox: vec4f, oy: vec4f, od: vec4f) {
+  if (d >= 1.0) {
+    return;
+  }
+  // points on the line: n d + (-n.y, n.x) t, the region is on the left
+  let h = sqrt(max(1.0 - d * d, 0.0));
+  let slope = n.x * oy - n.y * ox;
+  let q = od - (ox * n.x + oy * n.y) * d;
+  let para = abs(slope) < vec4f(1.0e-6);
+  if (any(para & (q < vec4f(0.0)))) {
+    return;
+  }
+  let t = q / select(slope, vec4f(1.0), para);
+  let hi4 = select(vec4f(4.0), t, !para & (slope > vec4f(0.0)));
+  let lo4 = select(vec4f(-4.0), t, !para & (slope < vec4f(0.0)));
+  let hi = min(min(hi4.x, hi4.y), min(hi4.z, hi4.w));
+  let lo = max(max(lo4.x, lo4.y), max(lo4.z, lo4.w));
+  let t0 = max(-h, lo);
+  let t1 = min(h, hi);
+  if (t1 <= t0) {
+    return;
+  }
+  (*r).area += d * (t1 - t0);
+  (*r).open = (*r).open || lo <= -h || hi >= h;
+  let p0 = n * d + vec2f(-n.y, n.x) * t0;
+  let p1 = n * d + vec2f(-n.y, n.x) * t1;
+  let e = vec2f(dot(p0, p1), p0.y * p1.x - p0.x * p1.y);
+  if (dot(e, e) > 1.0e-20) {   // (a corner at the centre of the disk has no angle)
+    let z = (*r).z;
+    (*r).z = vec2f(z.x * e.x - z.y * e.y, z.x * e.y + z.y * e.x);
+  }
 }
 
-fn diskEdgeArea(a: vec2f, b: vec2f) -> f32 {
-  let d = b - a;
-  let A = dot(d, d);
-  if (A < 1.0e-12) {
-    return 0.0;
-  }
-  let B = dot(a, d);
-  let disc = B * B - A * (dot(a, a) - 1.0);
-  if (disc <= 0.0) {
-    return diskSector(a, b);
-  }
-  let sq = sqrt(disc);
-  let t1 = clamp((-B - sq) / A, 0.0, 1.0);
-  let t2 = clamp((-B + sq) / A, 0.0, 1.0);
-  let p1 = a + d * t1;
-  let p2 = a + d * t2;
-  // the arcs (atan2) only where an end lies outside the disk
-  var area = 0.5 * (p1.x * p2.y - p1.y * p2.x);
-  if (t1 > 0.0) {
-    area += diskSector(a, p1);
-  }
-  if (t2 < 1.0) {
-    area += diskSector(p2, b);
-  }
-  return area;
-}
-
-// Fraction of the sun disk for which the pixel is covered and passes the clipping. Every
-// blurred constraint is a half-plane n . u <= d; those that are always (|d| >= |n|) satisfied
-// are dropped, a violated one gives 0. One active constraint: closed form; more: the square
-// around the disk clipped by them, intersected exactly with the disk. A translated triangle
-// (all three edges blurred) covers the sun offsets of the triangle {Wj_i . u <= w_i}: its
-// vertices are known, so it starts from that triangle instead (no clipping without clip
-// constraints).
-// The clipping half-planes {cK . u <= dK}, at most 5, are kept as a queue in scalars (c0 / d0 first)
-fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, apUy: vec2f, translated: bool, clipFree: bool) -> f32 {
-  var cn: array<vec2f, 5>;
-  var cd: array<f32, 5>;
-  var na = 0u;
-  let Ws = array<vec2f, 3>(r7.xy, r7.zw, -r7.xy - r7.zw);
-  for (var i = 0u; i < 3u; i++) {
-    if (w[i] < m[i]) {   // m > 0 here: shared edges were rejected by w >= 0 already
-      cn[na] = Ws[i];
-      cd[na] = w[i];
-      na++;
-    }
-  }
-  let ne = na;
+// w, m: edge functions at the pixel and their reach |Wj|; r7: Wj0, Wj1; rho, ap and their u-derivatives
+fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, apUy: vec2f, clipFree: bool) -> f32 {
+  // m > 0 where w < m: shared edges were rejected by w >= 0 already
+  let cut = w < m;
+  let im = select(vec3f(0.0), 1.0 / max(m, vec3f(1.0e-20)), cut);
+  let n0 = r7.xy * im.x;
+  let n1 = r7.zw * im.y;
+  let n2 = -(r7.xy + r7.zw) * im.z;
+  let de = select(vec3f(2.0), w * im, cut);
+  var n3 = vec2f(0.0);
+  var n4 = vec2f(0.0);
+  var dc = vec2f(2.0);
   if (!clipFree) {
     let rl = length(r8.xy);
     if (1.0 - rho <= -rl) {
       return 0.0;
     }
     if (1.0 - rho < rl) {
-      cn[na] = r8.xy;
-      cd[na] = 1.0 - rho;
-      na++;
+      n3 = r8.xy / rl;
+      dc.x = (1.0 - rho) / rl;
     }
+    // g(ap + apU u) ~ g + grad . (apU u) >= 0  <=>  -(apU^T grad) . u <= g
     let g = irisSdf(ap);
     let irisN = -(g.y * r8.zw + g.z * apUy);
     let il = length(irisN);
@@ -1669,76 +1681,37 @@ fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, ap
       return 0.0;
     }
     if (g.x < il) {
-      cn[na] = irisN;
-      cd[na] = g.x;
-      na++;
+      n4 = irisN / il;
+      dc.y = g.x / il;
     }
   }
-  if (na == 0u) {
+  let dMin = min(min(de.x, min(de.y, de.z)), min(dc.x, dc.y));
+  if (dMin >= 1.0) {
     return 1.0;
   }
-  if (na == 1u) {
-    return diskFraction(cd[0], cn[0]);
+  var r: DiskCut;
+  r.area = 0.0;
+  r.z = vec2f(1.0, 0.0);
+  r.open = false;
+  addChord(&r, n0, de.x, vec4f(n1.x, n2.x, n3.x, n4.x), vec4f(n1.y, n2.y, n3.y, n4.y), vec4f(de.yz, dc));
+  addChord(&r, n1, de.y, vec4f(n0.x, n2.x, n3.x, n4.x), vec4f(n0.y, n2.y, n3.y, n4.y), vec4f(de.xz, dc));
+  addChord(&r, n2, de.z, vec4f(n0.x, n1.x, n3.x, n4.x), vec4f(n0.y, n1.y, n3.y, n4.y), vec4f(de.xy, dc));
+  if (!clipFree) {
+    addChord(&r, n3, dc.x, vec4f(n0.x, n1.x, n2.x, n4.x), vec4f(n0.y, n1.y, n2.y, n4.y), vec4f(de, dc.y));
+    addChord(&r, n4, dc.y, vec4f(n0.x, n1.x, n2.x, n3.x), vec4f(n0.y, n1.y, n2.y, n3.y), vec4f(de, dc.x));
   }
-  // Two halves of one array: the clipper reads one and writes the other (no array copies)
-  var poly: array<vec2f, 24>;
-  var n = 4u;
-  var k0 = 0u;
-  var src = 0u;
-  let det = Ws[1].x * Ws[2].y - Ws[1].y * Ws[2].x;
-  if (translated && ne >= 2u && abs(det) > 1.0e-8) {
-    let v0 = vec2f(w.y * Ws[2].y - w.z * Ws[1].y, Ws[1].x * w.z - Ws[2].x * w.y) / det;
-    let v1 = vec2f(w.z * Ws[0].y - w.x * Ws[2].y, Ws[2].x * w.x - Ws[0].x * w.z) / det;
-    let v2 = vec2f(w.x * Ws[1].y - w.y * Ws[0].y, Ws[0].x * w.y - Ws[1].x * w.x) / det;
-    if (na == ne) {
-      let a = diskEdgeArea(v0, v1) + diskEdgeArea(v1, v2) + diskEdgeArea(v2, v0);
-      return clamp(abs(a) * 0.318309886, 0.0, 1.0);
+  // atan2 knows the arcs modulo 2 pi. Lines that all miss the inner 0.95 leave more than half the circle;
+  // any other set leaves at least 0.6 rad less than all of it, so a small negative sum is a rounded 0.
+  var arc = 0.0;
+  if (r.open) {
+    arc = atan2(r.z.y, r.z.x);
+    if (dMin >= 0.95) {
+      arc += select(0.0, 6.2831853, arc < 3.0);
+    } else if (arc < 0.0) {
+      arc = select(arc + 6.2831853, 0.0, arc > -0.4);
     }
-    poly[0] = v0;
-    poly[1] = v1;
-    poly[2] = v2;
-    n = 3u;
-    k0 = ne;
-  } else {
-    poly[0] = vec2f(-1.0, -1.0);
-    poly[1] = vec2f(1.0, -1.0);
-    poly[2] = vec2f(1.0, 1.0);
-    poly[3] = vec2f(-1.0, 1.0);
   }
-  for (var k = k0; k < na; k++) {
-    // keep the part with cn . u <= cd (Sutherland-Hodgman)
-    let nrm = cn[k];
-    let d = cd[k];
-    if (n == 0u || dot(nrm, nrm) < 1.0e-12) {
-      if (d < 0.0) {
-        n = 0u;
-      }
-      continue;
-    }
-    let dst = 12u - src;
-    var m = 0u;
-    for (var i = 0u; i < n; i++) {
-      let a = poly[src + i];
-      let b = poly[src + (i + 1u) % n];
-      let da = dot(nrm, a) - d;
-      let db = dot(nrm, b) - d;
-      if (da <= 0.0) {
-        poly[dst + m] = a;
-        m++;
-      }
-      if ((da <= 0.0) != (db <= 0.0)) {
-        poly[dst + m] = a + (b - a) * (da / (da - db));
-        m++;
-      }
-    }
-    src = dst;
-    n = m;
-  }
-  var area = 0.0;
-  for (var i = 0u; i < n; i++) {
-    area += diskEdgeArea(poly[src + i], poly[src + (i + 1u) % n]);
-  }
-  return clamp(abs(area) * 0.318309886, 0.0, 1.0);
+  return clamp((r.area + arc) * 0.159154943, 0.0, 1.0);
 }
 
 // The cell flags, computed once per cell by pyramid and kept in the spare w of the first
@@ -1847,7 +1820,7 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
   let tauIn = dot(wc, sTri[o + 10u].xyz) / max(wc.x + wc.y + wc.z, 1.0e-6);
   let r7 = sTri[o + 7u];
   let r8 = sTri[o + 8u];
-  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, r7, rho, ap, r8, r9.xy, sTri[o + 11u].w > 0.0, clipFree);
+  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, r7, rho, ap, r8, r9.xy, clipFree);
 }
 
 // ---- Whole-tile fast path ------------------------------------------------------------
@@ -1933,9 +1906,9 @@ fn tilePlane(o: u32, lo: vec2f, hi: vec2f) -> vec4f {
   return vec4f(r2.z, c, r4.x * r3.w, r4.y * r3.w);
 }
 
-// ---- Entry: per-pixel gather, one workgroup per tile ---------------------------------
+// ---- Entry: per-pixel gather, one workgroup per tile and chunk of its list ---------------------------------
 var<workgroup> sTri: array<vec4f, 768>;   // GATHER_BATCH * TRI_VEC4
-var<workgroup> sRange: vec2u;
+var<workgroup> sRange: vec3u;   // list positions [x, y) of the chunk, tile
 var<workgroup> sPlane: array<atomic<u32>, 9>;   // f32 bits; per channel: value at the tile centre, d/dx, d/dy
 // Smooth splats (soft rim >= LATTICE_MIN_RIM pixels) and blurred boundary triangles (blur
 // semi-axes >= LATTICE_MIN_BLUR pixels) are evaluated on a 5 x 5 lattice (spacing TILE / 4)
@@ -2047,14 +2020,16 @@ fn storeRec(v: vec4f, n: u32, recLen: u32, li: u32, t: u32) {
 }
 
 @compute @workgroup_size(${GATHER_TILE}, ${GATHER_TILE})
-fn gather(@builtin(workgroup_id) wid: vec3u,
+fn gather(@builtin(workgroup_id) group: vec3u,
           @builtin(local_invocation_id) lid: vec3u,
           @builtin(local_invocation_index) li: u32) {
   let nt = numTiles();
-  let tile = wid.y * nt.x + wid.x;
   if (li == 0u) {
     let cap = u32(P.h.x);
-    sRange = vec2u(min(tileOffset[tile], cap), min(tileOffset[tile + 1u], cap));
+    let item = tileOffset[nt.x * nt.y + 1u + GATHER_ARGS + group.x];
+    let tile = item & 0xFFFFu;
+    let first = tileOffset[tile] + (item >> 16u) * GATHER_CHUNK;
+    sRange = vec3u(min(first, cap), min(min(first + GATHER_CHUNK, tileOffset[tile + 1u]), cap), tile);
   }
   if (li < 9u) {
     atomicStore(&sPlane[li], 0u);
@@ -2066,10 +2041,11 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     atomicStore(&sLat3A[li], 0u);
   }
   let range = workgroupUniformLoad(&sRange);
-  let tileLo = vec2f(wid.xy * TILE);
+  let wid = vec2u(range.z % nt.x, range.z / nt.x);
+  let tileLo = vec2f(wid * TILE);
   let tileHi = tileLo + vec2f(f32(TILE));
 
-  let px = wid.xy * TILE + lid.xy;
+  let px = wid * TILE + lid.xy;
   let W = u32(P.c.z);
   let inside = px.x < W && px.y < u32(P.c.w);
   // Pixel centre, nudged by a fixed sub-pixel amount: a ghost that is symmetric about the optical axis has a row of mesh
@@ -2268,16 +2244,12 @@ fn gather(@builtin(workgroup_id) wid: vec3u,
     col[c] += max(pl.x + pl.y * dc.x + pl.z * dc.y, 0.0);
   }
 
-  // Each pixel is owned by exactly one thread: plain read-modify-write, no contention.
-  // (Adds rather than stores so multi-pass sun jitter accumulates.)
+  // The chunks of a tile (and the passes of the multi-pass sun jitter) add up
   if (inside) {
     let pix = px.y * W + px.x;
     for (var c = 0u; c < 3u; c++) {
       if (col[c] > 0.0) {
-        let i = pix * 3u + c;
-        let old = atomicLoad(&acc[i]);
-        let add = u32(min(col[c] * P.g.w + 0.5, 4.2e9));
-        atomicStore(&acc[i], select(0xFFFFFFFFu, old + add, old <= 0xFFFFFFFFu - add));
+        splat(pix * 3u + c, u32(min(col[c] * P.g.w + 0.5, 4.2e9)));
       }
     }
   }
