@@ -32,6 +32,7 @@
           title="Use the Abbe numbers of the lens file (5th column of a lens row, or the vno column of a .fx file) for the dispersion of each glass; elements without one keep the default dispersion (Abbe number 49.5). Will refit when changed"><input
             type="checkbox" id="abbe" checked> Use Abbe numbers (where given)</label>
       </div>
+      <button id="lensView" title="Side view of the loaded lens with the path of the light; follows the sun, iris and isolate ghost sliders">Show lens drawing</button>
       <label>View<select id="view">
           <option value="0">Selected method</option>
           <option value="1">Ground truth</option>
@@ -129,6 +130,19 @@
       <div id="fitText"><span id="fitStage"></span><span id="fitPct"></span></div>
     </div>
   </div>
+  <div id="lensPopup">
+    <div id="lensCard">
+      <div id="lensHead"><b>Lens drawing</b><button id="lensClose" title="Close (Esc)">&times;</button></div>
+      <div id="lensCtl">
+        <label title="Angle of the light off the optical axis, for this drawing only. Follows the sun of the scene until it is moved; the button goes back to it">Sun angle <input type="range" id="lensAngle" min="0" max="89" step="0.1" value="0"> <span id="lensAngleV"></span></label>
+        <button id="lensAngleReset" title="Follow the sun of the scene again">Scene sun</button>
+        <label title="Same as the isolate ghost slider of the scene (-1: none, 0: brightest)">Ghost <input type="range" id="lensGhost" min="-1" max="0" step="1" value="-1"> <span id="lensGhostV"></span></label>
+        <label title="Also draw the refracted path of the light when a ghost is isolated"><input type="checkbox" id="lensNormal"> Also draw the normal path</label>
+      </div>
+      <canvas id="lensCanvas"></canvas>
+      <div id="lensCaption"></div>
+    </div>
+  </div>
   <script src="src/pbrtDat.js"></script>
   <script src="src/optics.js"></script>
   <script src="src/lens.js"></script>
@@ -139,6 +153,7 @@
   <script src="src/exportFit.js"></script>
   <script src="src/exportRaster.js"></script>
   <script src="src/main.js"></script>
+  <script src="src/lensView.js"></script>
 </body>
 
 </html>

@@ -133,6 +133,99 @@ small {
   display: none
 }
 
+/* lens drawing popup */
+#lensPopup {
+  position: fixed;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .35);
+  z-index: 11
+}
+
+#lensPopup.show {
+  display: flex
+}
+
+#lensCard {
+  max-width: 96vw;
+  max-height: 96vh;
+  overflow: auto;
+  padding: 12px 14px;
+  background: var(--panel);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .35);
+  backdrop-filter: blur(6px)
+}
+
+#lensHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px
+}
+
+#lensClose {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  width: 28px;
+  height: 28px;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer
+}
+
+#lensCtl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  margin-bottom: 8px;
+  font-size: 13px
+}
+
+#lensCtl label {
+  display: flex;
+  align-items: center;
+  gap: 6px
+}
+
+#lensCtl input[type=range] {
+  width: 180px;
+  accent-color: var(--acc)
+}
+
+#lensCtl button {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: pointer
+}
+
+#lensCtl span {
+  font-variant-numeric: tabular-nums;
+  min-width: 9ch
+}
+
+#lensCanvas {
+  position: static;
+  display: block;
+  touch-action: auto
+}
+
+#lensCaption {
+  margin-top: 8px;
+  white-space: pre-line;
+  font-size: 13px
+}
+
 /* progress popup while a lens is fitted */
 #fitPopup {
   position: fixed;
