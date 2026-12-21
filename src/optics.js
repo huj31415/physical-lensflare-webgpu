@@ -31,6 +31,11 @@ const MAX_ZONE_DEG = 90;
 
 const STEP_STRIDE = 64;     // u32 per ghost in the step buffer (= workgroup size)
 const MAX_SURFACES = 32;    // lens table lives in 64 vec4 of workgroup memory
+// A ghost needs N + 2 (j - i) steps (up to 3 N - 2) for N surfaces: bigger lenses use a second compute kernel variant
+// with bigger tables. It is a little slower (more workgroup memory), so lenses that fit the limits above keep the first.
+const STEP_STRIDE_EXT = 128;
+const MAX_SURFACES_EXT = 48;
+const STEP_SHARED_EXT = 64;  // steps per ghost that the extended kernels copy to workgroup memory; a longer ghost reads the buffer
 
 // Polynomial fit layout (per zone, channel and degree):
 //   5 outputs (sensor x/y, aperture x/y, tau) x 21 terms, then tauMax.

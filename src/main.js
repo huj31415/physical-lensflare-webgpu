@@ -34,7 +34,7 @@ const SLIDERS = [
   ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 50],
   ['vis', 'Hide ghosts dimmer than (display level /255)', 0, 8, 0.05, 0.5],
   ['iso', 'Isolate ghost (-1 = all, 0 = brightest)', -1, 100, 1, -1],
-  ['grid', 'Sparse grid cells per side', 8, GRID_MAX, 4, 32],
+  ['grid', 'Sparse grid cells per side', 8, GRID_MAX, 4, 24],
   ['hjit', 'Grid sun-jitter passes per frame (multi-pass)', 1, MAX_JITTER_PASSES, 1, 1],
   ['az', 'Sun azimuth', -0.6, 0.6, 0.01, 0.1],
   ['el', 'Sun elevation', -0.15, 0.6, 0.01, 0.12],
@@ -116,6 +116,7 @@ function updateCamera() {
 let device, ctx, canvasFormat;
 let computeBGL, hwBGL, binBGL;
 let csPipeline, gvPipeline, resolvePipeline, hwPipeline, renderPipeline;
+let computeLayout, computeExt = false;   // the trace kernels come in two variants (see shaders.js, buildCsSource)
 let binScanPipeline, binFillPipeline, gatherPipeline, pyramidPipeline, primBuildPipeline;
 let primBuffer;
 let nodeBuffer, levelUniform;
@@ -229,6 +230,16 @@ const needsRefit = () => !isBusy && fullModel && fullModel.roi < fitRadiusMm() *
 // ---------------------------------------------------------------------------
 // Lens loading: parse -> fit (CPU) -> upload
 // ---------------------------------------------------------------------------
+// Trace kernels for the model: the extended variant (bigger workgroup tables) only for lenses that need it. The other
+// passes do not use those tables, so only these three pipelines change.
+function setComputeVariant(ext) {
+  if (!device || !computeLayout || ext === computeExt) return;
+  const module = device.createShaderModule({ code: ext ? CS_SOURCE_EXT : CS_SOURCE });
+  [csPipeline, gvPipeline, resolvePipeline] = ['cs', 'gv', 'resolve'].map(entryPoint =>
+    device.createComputePipeline({ label: entryPoint, layout: computeLayout, compute: { module, entryPoint } }));
+  computeExt = ext;
+}
+
 function uploadModel(model) {
   [lensBuffer, stepBuffer, zoneBuffer, coefBuffer, ghostListBuffer].forEach(b => b && b.destroy());
 
@@ -244,11 +255,13 @@ function uploadModel(model) {
       n(4), model.coatLambda0[k], model.IOR[model.GCH][k], 0,
     ], k * 12);
   });
-  const stepData = new Uint32Array(model.NUM_GHOSTS * STEP_STRIDE);
+  const stride = model.STEP_STRIDE;
+  const stepData = new Uint32Array(model.NUM_GHOSTS * stride);
   model.GHOST_STEPS.forEach((seq, g) => {
-    stepData[g * STEP_STRIDE] = seq.length;
-    stepData.set(seq, g * STEP_STRIDE + 1);
+    stepData[g * stride] = seq.length;
+    stepData.set(seq, g * stride + 1);
   });
+  setComputeVariant(model.EXT);
 
   const STORAGE = GPUBufferUsage.STORAGE;
   lensBuffer = createBufferWithData(lensData, STORAGE);
@@ -779,7 +792,8 @@ $('exportFit').onclick = () => {
         { binding: 8, visibility: STAGE, buffer: ro },   // ghostList
       ],
     });
-    const computeLayout = device.createPipelineLayout({ bindGroupLayouts: [computeBGL] });
+    computeLayout = device.createPipelineLayout({ bindGroupLayouts: [computeBGL] });
+    computeExt = false;
     [csPipeline, gvPipeline, resolvePipeline] = ['cs', 'gv', 'resolve'].map(entryPoint =>
       device.createComputePipeline({ label: entryPoint, layout: computeLayout, compute: { module: computeModule, entryPoint } }));
 

@@ -134,7 +134,7 @@ function dispersedIndex(n, wl, V = 0) {
 function buildLensModel(datText, index, targetFocal = 0, nch = 3, useAbbe = false) {
   const { LENS, IRIS_IDX, FOCAL_LENGTH } = parsePBRTLens(datText, targetFocal);
   const NUM_SURFACES = LENS.length;
-  if (NUM_SURFACES > MAX_SURFACES) throw new Error(`lens has ${NUM_SURFACES} surfaces (max ${MAX_SURFACES})`);
+  if (NUM_SURFACES > MAX_SURFACES_EXT) throw new Error(`lens has ${NUM_SURFACES} surfaces (max ${MAX_SURFACES_EXT})`);
 
   const Z_POS = [0];
   for (let k = 0; k < NUM_SURFACES; k++) Z_POS.push(Z_POS[k] + LENS[k][1]);
@@ -163,12 +163,14 @@ function buildLensModel(datText, index, targetFocal = 0, nch = 3, useAbbe = fals
     for (let k = 0; k <= j; k++) seq.push(k | (k === j ? 2 << 8 : 0));
     for (let k = j - 1; k >= i; k--) seq.push(k | (k === i ? 3 << 8 : 1 << 8));
     for (let k = i + 1; k < NUM_SURFACES; k++) seq.push(k);
-    if (seq.length + 1 > STEP_STRIDE) throw new Error(`ghost needs ${seq.length} steps (max ${STEP_STRIDE - 1})`);
+    if (seq.length + 1 > STEP_STRIDE_EXT) throw new Error(`ghost needs ${seq.length} steps (max ${STEP_STRIDE_EXT - 1})`);
     return seq;
   });
+  // Lenses beyond the usual limits get the compute kernels with bigger tables (slower: see optics.js)
+  const EXT = NUM_SURFACES > MAX_SURFACES || GHOST_STEPS.some(seq => seq.length + 1 > STEP_STRIDE);
 
   return {
-    index, LENS, NUM_SURFACES, IRIS_IDX, FOCAL_LENGTH,
+    index, EXT, STEP_STRIDE: EXT ? STEP_STRIDE_EXT : STEP_STRIDE, LENS, NUM_SURFACES, IRIS_IDX, FOCAL_LENGTH,
     PUPIL_RADIUS: LENS[0][3],
     // sag of the front surface at its aperture: rays that hit it near the rim start up to PUPIL_SAG * tan(theta) outside
     // the pupil disc on the plane z = 0 (the launch plane of every trace)

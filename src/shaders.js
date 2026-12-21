@@ -188,13 +188,15 @@ function evalZoneWgsl() {
   return L.join('\n');
 }
 
-const CS_SOURCE = `
+// ext: the variant for lenses beyond STEP_STRIDE / MAX_SURFACES (bigger tables, see optics.js)
+const buildCsSource = (ext) => `
 ${WGSL_COMMON}
 
 const COAT = ${wgslFloat(COAT_FLAT)};
 const COAT_MIN_INDEX = ${wgslFloat(COAT_MIN_INDEX)};
 const COAT_LUT_N = ${COAT_LUT_N}u;
-const STEP_STRIDE = ${STEP_STRIDE}u;
+const STEP_STRIDE = ${ext ? STEP_STRIDE_EXT : STEP_STRIDE}u;
+const STEP_SHARED = ${ext ? STEP_SHARED_EXT : STEP_STRIDE}u;
 const FIT_STRIDE = ${FIT_STRIDE}u;
 const MASK_N = ${MASK_N}u;
 const VERT_VEC4 = ${VERT_VEC4}u;
@@ -209,8 +211,8 @@ const VERT_VEC4 = ${VERT_VEC4}u;
 @group(0) @binding(8) var<storage, read> ghostList: array<u32>;         // indices of the ghosts that are not culled
 
 // Workgroup copies of data every thread needs
-var<workgroup> sLens: array<vec4f, 96>;   // 3 vec4f x MAX_SURFACES
-var<workgroup> sSteps: array<u32, ${STEP_STRIDE}>;
+var<workgroup> sLens: array<vec4f, ${(ext ? MAX_SURFACES_EXT : MAX_SURFACES) * 3}>;   // 3 vec4f x MAX_SURFACES
+var<workgroup> sSteps: array<u32, ${ext ? STEP_SHARED_EXT : STEP_STRIDE}>;
 
 struct TraceResult {
   ok:  bool,
@@ -222,11 +224,8 @@ struct TraceResult {
 
 fn loadSharedLens(li: u32) {
   let n = u32(P.f.x) * 3u;
-  if (li < n) {
-    sLens[li] = lens[li];
-  }
-  if (li + 64u < n) {
-    sLens[li + 64u] = lens[li + 64u];
+  for (var k = li; k < n; k += 64u) {
+    sLens[k] = lens[k];
   }
 }
 
@@ -301,13 +300,14 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
   } else {
     stepCount = steps[base];
   }
+${ext ? '  let stepsShared = useShared && stepCount < STEP_SHARED;   // a longer ghost reads its steps from the buffer' : '  let stepsShared = useShared;'}
   let thinFilm = P.f.w > 0.5;       // coating modes 1 and 2 are lossless in transmission
   let multiLayer = P.f.w > 1.5;
   let lambdaNm = chanLambda(channel);
 
   for (var i = 1u; i <= stepCount; i++) {
     var packed = 0u;
-    if (useShared) {
+    if (stepsShared) {
       packed = sSteps[i];
     } else {
       packed = steps[base + i];
@@ -2404,3 +2404,5 @@ fn resolve(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
   hist[idx] = vec4f(prev + (cur - prev) / (P.g.x + 1.0), 1.0);
 }
 `;
+const CS_SOURCE = buildCsSource(false);
+const CS_SOURCE_EXT = buildCsSource(true);

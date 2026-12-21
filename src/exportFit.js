@@ -43,6 +43,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
   const tauTexels = Math.ceil((T + 1) / 4);             // tau terms + log(tau) upper clamp
   const fitTexels = T + tauTexels;                      // per (ghost, zone, channel)
   const nG = M.NUM_GHOSTS, nZ = M.NUM_ZONES, nGZ = nG * nZ, NC = M.NCH, lutF = coatLutFloats(NC);
+  const stepStride = (M.GHOST_STEPS.reduce((m, s) => Math.max(m, s.length + 1), 1) + 3) & ~3;   // per lens (a multiple of 4: section sizes are)
   const chNames = NC === 3 ? 'R, G, B' : M.CH.wl.map(w => w + ' nm').join(', ');
 
   // ---- sections (sizes in floats, all multiples of 4)
@@ -53,7 +54,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
     ['MASKS', nGZ * MASK_N * MASK_N, `per ghost and zone: ${MASK_N} x ${MASK_N} grid (row-major, j = v) of max(rho, |sensor| / ROI); <= 1 inside the ghost`],
     ['SUNJ', nGZ * M.SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
     ['LENS', M.NUM_SURFACES * 12, 'per surface: [z, radius, semi-aperture, is iris], [index of channels 0..3], [index of channel 4 (0 with 3 channels), coating lambda0 nm, index of the middle channel, 0]'],
-    ['STEPS', nG * STEP_STRIDE, `per ghost: [count, packed steps...] (bits 0-7 surface, bit 8 reversed, bit 9 reflect)`],
+    ['STEPS', nG * stepStride, `per ghost: [count, packed steps...] (bits 0-7 surface, bit 8 reversed, bit 9 reflect)`],
     ['COATLUT', M.coatLUT ? M.coatLUT.length : 0, `multilayer coating table (empty unless COAT_MODE = 2): per surface and incidence side ${COAT_LUT_N + 1} texels, a header [cos of the critical angle of every channel, padded to ${lutF} floats] then ${COAT_LUT_N} samples [reflectance of every channel, padded to ${lutF} floats] at w = i / ${COAT_LUT_N - 1}, w^2 = (cos^2 - cc^2) / (1 - cc^2)`],
   ];
   const offsets = {};
@@ -72,8 +73,8 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
     const [si, sj] = M.ghosts[g];
     data.set([M.ghostScore ? M.ghostScore[g] : 0, si, sj, M.GHOST_STEPS[g].length], offsets.GHOSTS + g * 4);
     const steps = M.GHOST_STEPS[g];
-    data[offsets.STEPS + g * STEP_STRIDE] = steps.length;
-    data.set(steps, offsets.STEPS + g * STEP_STRIDE + 1);
+    data[offsets.STEPS + g * stepStride] = steps.length;
+    data.set(steps, offsets.STEPS + g * stepStride + 1);
   }
   data.set(M.zones.subarray(0, nGZ * 8), offsets.ZONES);
   data.set(M.coefs.subarray(M.maskBase, M.maskBase + nGZ * MASK_N * MASK_N), offsets.MASKS);
@@ -110,7 +111,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
 
   const consts = {
     NUM_GHOSTS: nG, NUM_ZONES: nZ, D_THETA: M.D_THETA, MAX_ZONE_ANGLE: M.MAX_ZONE_ANGLE, ZONES_AUTO: !!M.zoneAuto, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
-    FIT_TEXELS: fitTexels, TAU_TEXELS: tauTexels, SUN_J_FLOATS: M.SUN_J_FLOATS, STEP_STRIDE,
+    FIT_TEXELS: fitTexels, TAU_TEXELS: tauTexels, SUN_J_FLOATS: M.SUN_J_FLOATS, STEP_STRIDE: stepStride,
     NUM_CHANNELS: NC, GREEN_CHANNEL: M.GCH, COAT_LUT_VEC4: lutF / 4,
     NUM_SURFACES: M.NUM_SURFACES, IRIS_IDX: M.IRIS_IDX, IRIS_MAX_RADIUS: M.LENS[M.IRIS_IDX][3],
     PUPIL_RADIUS: M.PUPIL_RADIUS, Z_SENSOR: M.Z_SENSOR, FOCAL_LENGTH: M.FOCAL_LENGTH,
