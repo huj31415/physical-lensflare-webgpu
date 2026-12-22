@@ -440,7 +440,7 @@ let pbrtDatStrings = [
      -223.726    9.400  1.673	  59.6
      -150.404    0.000  1.0		  65.2
   `,
-  `
+  /*`
     # SIGLER Super achromate telephoto, EFL=254mm, F/5.6
     # MLD, Page 175
     # Scaled to 250 mm from 100 mm			
@@ -463,7 +463,7 @@ let pbrtDatStrings = [
       -12.852  1.502	1.613	12.6
       19.813   5.008	1.603	13.4
       -20.378  0.000	1.0		14.8
-  `,
+  `,*/
   `
     # Wide-angle 100mm (38-degree) lens. Nakamura.			
     # MLD, p. 360
