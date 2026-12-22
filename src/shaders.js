@@ -3,13 +3,37 @@
 // rasterizer and display pass are in render.js. Constants come from optics.js.
 // ===========================================================================
 
+// ---- Iris blades (also used by the GLSL export) ------------------------------------------------
+const IRIS_BLADES = [5, 6, 7, 8, 9, 10, 12];   // the blade counts on offer (0 = circle)
+
+// Statements that find the edge of a regular n-gon nearest to the point p, without trigonometry: m = (distance from the
+// centre along the edge's normal, that normal, distance of the edges from the centre for corners at 1). One edge faces +x,
+// so the shape matches diffraction spikes of which one is horizontal. p is folded onto the edges with normals in the upper
+// half plane (odd n) or the first quadrant (even n).
+function irisEdgeSource(n, wgsl) {
+  const v2 = wgsl ? 'vec2f' : 'vec2', v4 = wgsl ? 'vec4f' : 'vec4', even = n % 2 === 0;
+  const f = x => (Math.abs(x) < 1e-12 ? 0 : x).toFixed(8);
+  const lines = [
+    wgsl ? `let q = ${v2}(${even ? 'abs(p.x)' : 'p.x'}, abs(p.y));` : `vec2 q = vec2(${even ? 'abs(p.x)' : 'p.x'}, abs(p.y));`,
+    `m = ${v4}(q.x, 1.0, 0.0, ${f(Math.cos(Math.PI / n))});`,
+    wgsl ? 'var d = 0.0;' : 'float d;',
+  ];
+  for (let k = 1; k <= (even ? n / 4 : n / 2); k++) {
+    const c = f(Math.cos(2 * Math.PI * k / n)), s = f(Math.sin(2 * Math.PI * k / n));
+    lines.push(`d = dot(q, ${v2}(${c}, ${s}));`, `if (d > m.x) { m = ${v4}(d, ${c}, ${s}, m.w); }`);
+  }
+  if (even) lines.push('if (p.x < 0.0) { m.y = -m.y; }');
+  lines.push('if (p.y < 0.0) { m.z = -m.z; }');
+  return lines;
+}
+
 const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 
 // ---------------------------------------------------------------------------
 // Code shared by the compute and hardware-raster modules.
 // Each module must declare `acc` (the fixed-point accumulation buffer).
 //
-// Uniform block (8 vec4f, one block per dispatch via dynamic offset):
+// Uniform block (9 vec4f, one block per dispatch via dynamic offset):
 //   a: xyz = light direction (lens space), w = light angular radius
 //   b: x = 0 exact trace / 1 polynomial (also selects how grid vertices are computed),
 //      y = grid size (grid methods) or poly degree, z = sample count, w = max pupil radius
@@ -22,6 +46,7 @@ const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 //          sun derivatives, 2 = single pass with the fitted blur Jacobian), w = unused
 //   h: x = capacity of the gather rasterizer's tile list, y = offset of the sun Jacobians in `coefs`,
 //      z = capacity of the gather rasterizer's primitive list
+//   i: x = spectral channels, y = blade roundness of the iris (0 = polygon, 1 = circle)
 //
 // Hullin grid vertices (`verts`), VERT_VEC4 vec4f each:
 //   0: sensor xy, aperture xy            1: rho, tau, valid, pupil area per triangle
@@ -118,20 +143,30 @@ fn diskJitter(L: vec3f, u: f32, v: f32, radius: f32) -> vec3f {
   return normalize(L + T1 * d.x + T2 * d.y);
 }
 
+// Nearest edge of the iris polygon: distance of p along its normal, that normal, distance of the edges for corners at 1
+fn irisEdge(p: vec2f) -> vec4f {
+  var m = vec4f(0.0);
+  switch u32(P.c.y) {
+${IRIS_BLADES.map(n => `    ${n === 10 ? 'case 10u, default' : `case ${n}u`}: {\n${irisEdgeSource(n, true).map(l => '      ' + l).join('\n')}\n    }`).join('\n')}
+  }
+  return m;
+}
+
+// Distance to the iris edge in aperture units (positive inside) and its gradient. The blade roundness blends the polygon
+// with the circle through its corners: soft corners and slightly curved blades (not an exact distance then)
+fn irisSdf(a: vec2f) -> vec3f {
+  let r = max(length(a), 1.0e-6);
+  if (P.c.y < 3.0) {
+    return vec3f(P.c.x - r, -a / r);
+  }
+  let e = irisEdge(a);
+  let k = P.i.y;
+  return vec3f(P.c.x * mix(e.w, 1.0, k) - mix(e.x, r, k), -mix(e.yz, a / r, k));
+}
+
 // Polygonal (or circular) iris test
 fn irisOK(a: vec2f) -> bool {
-  let r = length(a);
-  if (r > P.c.x) {
-    return false;
-  }
-  let numBlades = P.c.y;
-  if (numBlades < 3.0) {
-    return true;
-  }
-  let sector = 6.2831853 / numBlades;
-  let angle = atan2(a.y, a.x);
-  let relAngle = angle - sector * floor(angle / sector) - 0.5 * sector;
-  return r * cos(relAngle) <= P.c.x * cos(0.5 * sector);
+  return irisSdf(a).x >= 0.0;
 }
 
 // Saturating fixed-point add (a wrapped u32 would turn the brightest caustics black)
@@ -1608,20 +1643,6 @@ fn binFill(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
 }
 
 // ---- Analytic sun-disk coverage ---------------------------------------------------------
-// Signed distance to the iris edge in aperture units (positive inside) and its gradient
-fn irisSdf(a: vec2f) -> vec3f {
-  let r = max(length(a), 1.0e-6);
-  let numBlades = P.c.y;
-  if (numBlades < 3.0) {
-    return vec3f(P.c.x - r, -a / r);
-  }
-  let sector = 6.2831853 / numBlades;
-  let angle = atan2(a.y, a.x);
-  let centre = sector * (floor(angle / sector) + 0.5);
-  let n = vec2f(cos(centre), sin(centre));
-  return vec3f(P.c.x * cos(0.5 * sector) - dot(a, n), -n);
-}
-
 // Fraction of the sun disk for which the pixel is covered and passes the clipping. Every blurred
 // constraint is a half-plane n . u <= d; those that always hold (d >= |n|) are dropped, one that
 // never holds gives 0. The rest (at most 5: three edges, rho, iris) cut a convex region out of the

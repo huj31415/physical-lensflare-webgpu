@@ -79,7 +79,7 @@ function renderExport() {
     '<button class="expRemove" title="Drop this fit from the list">Remove</button></div></div>').join('');
   $('expGlobal').textContent = `For every lens, from the current controls: polynomial degree ${getVal('deg')}, grid ${getVal('grid')}, ` +
     `flare image 1/${getVal('gres')} resolution. ` +
-    'Sun size, iris, blades, intensity and upsampling start at their current values and can be changed in the shader menu.';
+    'Sun size, iris, blades, blade roundness, intensity and upsampling start at their current values and can be changed in the shader menu.';
   updateExportCount();
 }
 

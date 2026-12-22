@@ -29,6 +29,7 @@ const SLIDERS = [
   ['spp', 'log2 samples per ghost and channel (fixed budget)', 10, 20, 1, 15],
   ['spx', 'log2 samples per ghost pixel (sized budget)', -2, 8, 0.5, 3],
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
+  ['bround', 'Blade roundness (0 = straight blades, 1 = circle)', 0, 1, 0.02, 0],
   ['sun', 'Sun size', 0, 8, 0.1, 1],
   ['expo', 'Exposure (log10)', 3, 8, 0.1, 5.5],
   ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 50],
@@ -515,7 +516,7 @@ function packParams(method, jitterIdx, passes, frame, sunMode) {
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
     frame.accFrames, M.maskBase, sunMode, fixedPointScale(),
     TILE_LIST_CAP, M.sunJBase, PRIM_CAP, gScale,
-    M.NCH, 0, 0, 0,
+    M.NCH, getVal('bround'), 0, 0,
   ]);
 }
 
@@ -634,7 +635,7 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
 
 // Everything that changes the flare image (display-only settings are excluded).
 function stateSignature(ghostKey) {
-  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'deg', 'spp', 'spx', 'gres', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
+  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'bround', 'deg', 'spp', 'spx', 'gres', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
   return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), $('adapt').checked, lensIndex, appliedFit ? appliedFit.coat : '', ghostKey]);
 }
 
@@ -821,7 +822,7 @@ $('lensSave').onclick = () => {
 // Settings of the shader pack export: the current grid / sun / iris / exposure controls (exportUI.js chooses the lenses)
 const exportSettings = () => ({
   grid: getVal('grid'), sunMode: getVal('sunmode'), sunScale: getVal('sun'),
-  irisOpen: getVal('iris') / M.LENS[M.IRIS_IDX][3], blades: getVal('blades'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
+  irisOpen: getVal('iris') / M.LENS[M.IRIS_IDX][3], blades: getVal('blades'), bladeRound: getVal('bround'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
   resDiv: getVal('gres'), upsample: getVal('upf'),
   // traced grid vertices (method 2) need lens data at full precision
   traced: getVal('method') === 2 && $('exportPrec').value === 'f32',

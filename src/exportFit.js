@@ -348,15 +348,34 @@ mat2 flareSunJ(FlareZone z, int channel) {
   return mat2(flareRot(j.xy, z.cosPhi, z.sinPhi), flareRot(j.zw, z.cosPhi, z.sinPhi));
 }
 
-// Polygonal (blades >= 3) or circular iris of radius r (<= FLARE_IRIS_MAX_RADIUS), aperture point a in mm
-bool flareIrisOK(vec2 a, float r, float blades) {
-  float len = length(a);
-  if (len > r) return false;
-  if (blades < 3.0) return true;
-  float sector = 6.2831853 / blades;
-  float ang = atan(a.y, a.x);
-  float rel = ang - sector * floor(ang / sector) - 0.5 * sector;
-  return len * cos(rel) <= r * cos(0.5 * sector);
+// Nearest edge of the iris polygon: distance of p along its normal, that normal, distance of the edges for corners at 1.
+// One edge faces +x: the shape goes with diffraction spikes of which one is horizontal
+vec4 flareIrisEdge(vec2 p) {
+  vec4 m = vec4(0.0);
+${IRIS_BLADES.map((n, i) => `#${i ? 'elif' : 'if'} FLARE_BLADES == ${n}\n${irisEdgeSource(n, false).map(l => '  ' + l).join('\n')}`).join('\n')}
+#elif FLARE_BLADES >= 3
+#error "FLARE_BLADES: no such blade count (${[0, ...IRIS_BLADES].join(', ')})"
+#endif
+  return m;
+}
+
+// Distance (mm, positive inside) of aperture point a to the edge of an iris whose corners are at radius r
+// (<= FLARE_IRIS_MAX_RADIUS), and its gradient. FLARE_BLADE_ROUNDNESS blends the polygon with the circle through its corners:
+// soft corners and slightly curved blades (not an exact distance then)
+vec3 flareIrisSdf(vec2 a, float r) {
+  vec4 e = flareIrisEdge(a);
+  if (FLARE_BLADES >= 3 && FLARE_BLADE_ROUNDNESS <= 0.0) {
+    return vec3(r * e.w - e.x, -e.yz);
+  }
+  float len = max(length(a), 1.0e-6);
+  if (FLARE_BLADES < 3) {
+    return vec3(r - len, -a / len);
+  }
+  return vec3(r * mix(e.w, 1.0, FLARE_BLADE_ROUNDNESS) - mix(e.x, len, FLARE_BLADE_ROUNDNESS), -mix(e.yz, a / len, FLARE_BLADE_ROUNDNESS));
+}
+
+bool flareIrisOK(vec2 a, float r) {
+  return flareIrisSdf(a, r).x >= 0.0;
 }
 
 // Lens surface k: [z, radius, semi-aperture, is iris], [index of channels 0..3], [index of channel 4, coating lambda0 nm,

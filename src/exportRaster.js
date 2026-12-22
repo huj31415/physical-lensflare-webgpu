@@ -102,7 +102,7 @@ function flareNeeds(M, s, zoneTris) {
   };
 }
 
-// s: { grid, sunMode, sunScale, irisOpen, blades, exposure, visLevel, maxWidth, maxHeight, resDiv, upsample }
+// s: { grid, sunMode, sunScale, irisOpen, blades, bladeRound, exposure, visLevel, maxWidth, maxHeight, resDiv, upsample }
 // needs: flareNeeds() of the lens; maxSlots: the most ghosts at once of any lens in the pack (the layout of FLARE_SSBO_CTL,
 // and so the indirect.<pass> lines, are the same for all of them)
 function flareRasterConfig(M, s, needs, maxSlots = needs.slots) {
@@ -276,20 +276,12 @@ uint flatIndex() {
 }
 
 bool irisOK(vec2 a) {
-  return flareIrisOK(a, FLARE_IRIS_RADIUS, FLARE_BLADES);
+  return flareIrisOK(a, FLARE_IRIS_RADIUS);
 }
 
-// Signed distance to the iris edge in aperture units (positive inside) and its gradient
+// Distance to the iris edge in aperture units (positive inside) and its gradient
 vec3 irisSdf(vec2 a) {
-  float r = max(length(a), 1.0e-6);
-  if (FLARE_BLADES < 3.0) {
-    return vec3(FLARE_IRIS_RADIUS - r, -a / r);
-  }
-  float sector = 6.2831853 / FLARE_BLADES;
-  float angle = atan(a.y, a.x);
-  float centre = sector * (floor(angle / sector) + 0.5);
-  vec2 n = vec2(cos(centre), sin(centre));
-  return vec3(FLARE_IRIS_RADIUS * cos(0.5 * sector) - dot(a, n), -n);
+  return flareIrisSdf(a, FLARE_IRIS_RADIUS);
 }
 
 // First tangent of the frame used to offset a unit direction inside a cone; the second is cross(L, T1)
@@ -2332,7 +2324,9 @@ Settings (lib/flare/settings.glsl, also in Iris's shader options menu)
   LENS_ID                which of the lenses above
   FLARE_SUN_SCALE        sun angular size multiplier
   FLARE_IRIS_OPEN        iris radius as a fraction of the lens's wide-open radius
-  FLARE_BLADES           iris blades (0 = circular)
+  FLARE_BLADES           iris blades (0 = circular, ${IRIS_BLADES.join(', ')}); one blade edge faces sideways, which goes with
+                         diffraction spikes of which one is horizontal
+  FLARE_BLADE_ROUNDNESS  0 = straight blades and sharp corners, 1 = circle
   FLARE_INTENSITY        output scale (the lab's exposure)
   FLARE_VIS_LEVEL        skip ghosts whose brightest zone stays below this output level
   FLARE_UPSAMPLE         0 nearest, 1 bilinear, 2 Catmull-Rom, 3 Catmull-Rom without overshoot, 4 B-spline
@@ -2412,8 +2406,8 @@ function makeZip(files) {
 }
 
 // ---- Settings menu -------------------------------------------------------------------------
-const FLARE_OPTIONS = ['LENS_ID', 'FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADES', 'FLARE_VIS_LEVEL', 'FLARE_UPSAMPLE', 'FLARE_TRACED'];
-const FLARE_SLIDERS = ['FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_VIS_LEVEL'];
+const FLARE_OPTIONS = ['LENS_ID', 'FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADES', 'FLARE_BLADE_ROUNDNESS', 'FLARE_VIS_LEVEL', 'FLARE_UPSAMPLE', 'FLARE_TRACED'];
+const FLARE_SLIDERS = ['FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADE_ROUNDNESS', 'FLARE_VIS_LEVEL'];
 
 // The choices of an option: the presets and the exported value, sorted, as GLSL literals
 function flareChoices(value, presets, isInt) {
@@ -2433,7 +2427,8 @@ function flareSettingList(lenses, s, precision) {
     ['FLARE_INTENSITY', 'Flare intensity', flareChoices(s.exposure, [0.125, 0.25, 0.5, 0.71, 1, 1.41, 2, 4, 8].map(k => k * s.exposure)), 'output scale'],
     ['FLARE_SUN_SCALE', 'Sun size', flareChoices(s.sunScale, [0, 0.5, 1, 1.5, 2, 3, 4, 6, 8]), 'sun angular size multiplier'],
     ['FLARE_IRIS_OPEN', 'Iris opening', flareChoices(s.irisOpen, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]), 'fraction of the wide-open radius'],
-    ['FLARE_BLADES', 'Iris blades', flareChoices(s.blades, [0, 5, 6, 7, 8, 9, 10, 12]), 'fewer than 3 = circular'],
+    ['FLARE_BLADES', 'Iris blades', flareChoices(s.blades, [0, ...IRIS_BLADES], true), '0 = circular'],
+    ['FLARE_BLADE_ROUNDNESS', 'Blade roundness', flareChoices(s.bladeRound ?? 0, [0, 0.04, 0.08, 0.12, 0.16, 0.2, 0.3, 0.4, 0.5, 0.75, 1]), '0 = straight blades, 1 = circle'],
     ['FLARE_VIS_LEVEL', 'Faint ghost cutoff', flareChoices(s.visLevel, [0, 0.25, 0.5, 1, 2, 4].map(k => k / 255)), 'ghosts below this output level are skipped'],
     ['FLARE_UPSAMPLE', 'Flare upsampling', fixed(s.upsample ?? 4, [0, 1, 2, 3, 4]), 'used when the flare image is below screen resolution',
       ['Nearest', 'Bilinear', 'Catmull-Rom', 'Catmull-Rom, no overshoot', 'B-spline']],
@@ -2461,7 +2456,7 @@ function flareLang(settings) {
   const lines = ['# Lens flare settings (merge into the pack\'s lang/en_us.lang)', 'screen.FLARE=Lens flare'];
   for (const [name, label, { value, choices }, comment, names] of settings) {
     lines.push(`option.${name}=${label}`, `option.${name}.comment=${comment[0].toUpperCase()}${comment.slice(1)}`);
-    if (name === 'FLARE_BLADES') lines.push(`value.${name}.0.0=Circle`);
+    if (name === 'FLARE_BLADES') lines.push(`value.${name}.0=Circle`);
     if (names) choices.forEach(c => lines.push(`value.${name}.${c}=${names[+c]}`));
   }
   return lines.join('\n') + '\n';
