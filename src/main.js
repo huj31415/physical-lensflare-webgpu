@@ -407,11 +407,13 @@ async function loadLens(index) {
   try {
     const label = lensLabel(pbrtDatStrings[index], index);
     const config = fitConfig(index), roi = fitRoiMm();
-    const cacheKey = JSON.stringify(config) === DEFAULT_FIT_JSON ? DEFAULT_FIT_JSON : null;   // only the default configuration is cached
+    // a fit of this visit (exportUI.js), else for the default configuration the stored one (fitCache.js)
+    const held = sessionFitLoad(config, roi);
+    const cacheKey = !held && JSON.stringify(config) === DEFAULT_FIT_JSON ? DEFAULT_FIT_JSON : null;
     const cached = cacheKey ? await fitCacheLoad(cacheKey, roi) : null;
-    const model = buildLensModel(pbrtDatStrings[index], index, config.fov70 ? fovFocalLength(MC_FOV_DEG) : 0, config.ch5 ? 5 : 3, config.abbe);
-    selectCoating(model);
-    if (cached && applyCachedFit(model, cached)) {
+    const model = held || buildLensModel(pbrtDatStrings[index], index, config.fov70 ? fovFocalLength(MC_FOV_DEG) : 0, config.ch5 ? 5 : 3, config.abbe);
+    if (!held) selectCoating(model);
+    if (held || (cached && applyCachedFit(model, cached))) {
       model.fitCached = true;
     } else {
       await showFitProgress(`Fitting ${label}`);
@@ -425,6 +427,7 @@ async function loadLens(index) {
       setFitProgress(1, 'Uploading');
       if (cacheKey) fitCacheSave(cacheKey, model);   // in the background
     }
+    sessionFitSave(config, model);
     fullModel = model;
     lensIndex = index;
     appliedFit = config;
@@ -810,21 +813,14 @@ $('lensSave').onclick = () => {
   $('info').dataset.b = `\nDownloaded ${name}.dat`;
 };
 
-// Export the current fit (kept ghosts, current degree) and the compute rasterizer with the
-// current grid / sun / iris / exposure settings as a zip for a shader pack (exportRaster.js)
+// Settings of the shader pack export: the current grid / sun / iris / exposure controls (exportUI.js chooses the lenses)
 const exportSettings = () => ({
   grid: getVal('grid'), sunMode: getVal('sunmode'), sunScale: getVal('sun'),
-  irisRadius: getVal('iris'), blades: getVal('blades'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
+  irisOpen: getVal('iris') / M.LENS[M.IRIS_IDX][3], blades: getVal('blades'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
   resDiv: getVal('gres'), upsample: getVal('upf'),
   // traced grid vertices (method 2) need lens data at full precision
   traced: getVal('method') === 2 && $('exportPrec').value === 'f32',
 });
-$('exportFit').onclick = () => {
-  if (!M) return;
-  const name = lensLabel(pbrtDatStrings[lensIndex], lensIndex);
-  const { ex, cfg } = exportFlareFiles(M, getVal('deg'), $('exportPrec').value, name, exportSettings());
-  $('info').dataset.b = `\nExported ${M.NUM_GHOSTS} ghosts, degree ${getVal('deg')}, grid ${cfg.N}: ${ex.width} x ${ex.height} RGBA ${$('exportPrec').value} texture, ${cfg.passes.length} compute passes, flare image 1/${cfg.div} resolution`;
-};
 
 // ---------------------------------------------------------------------------
 // WebGPU initialization

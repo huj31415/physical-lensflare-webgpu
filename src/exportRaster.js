@@ -23,8 +23,10 @@ function flareWg64(threads) {
   return [gx, Math.ceil(n / gx)];
 }
 
-// s: { grid, sunMode, sunScale, irisRadius, blades, exposure, visLevel, maxWidth, maxHeight, resDiv, upsample }
-function flareRasterConfig(M, s) {
+// s: { grid, sunMode, sunScale, irisOpen, blades, exposure, visLevel, maxWidth, maxHeight, resDiv, upsample }
+// maxGhosts: the most ghosts of any lens in the pack (the layout of FLARE_SSBO_CTL, and so the indirect.<pass> lines,
+// are the same for all of them)
+function flareRasterConfig(M, s, maxGhosts = M.NUM_GHOSTS) {
   const N = s.grid | 0, G = M.NUM_GHOSTS;
   const sunMode = s.sunScale > 0 ? s.sunMode | 0 : 0;
   const sun = sunMode > 0;
@@ -40,7 +42,7 @@ function flareRasterConfig(M, s) {
   // work items of the gather: every tile has one (the image is written everywhere), a long list one per GATHER_CHUNK
   const itemCap = maxTiles + Math.ceil(tileListCap / GATHER_CHUNK);
   const partCap = 2048;   // chunks of split tiles whose partial sums can be stored; tiles beyond that are not split
-  const ctlList = 1, ctlArgs = 4 * Math.ceil((1 + G) / 4), ctlTC = ctlArgs + 8, ctlTO = ctlTC + 2 * maxTiles + 1;
+  const ctlList = 1, ctlArgs = 4 * Math.ceil((1 + maxGhosts) / 4), ctlTC = ctlArgs + 8, ctlTO = ctlTC + 2 * maxTiles + 1;
   const ctlPart = ctlTO + maxTiles + 1, ctlItems = ctlPart + maxTiles, ctlMerge = ctlItems + itemCap;
   const ctlSize = ctlMerge + maxTiles;
   const buffers = [
@@ -69,9 +71,7 @@ function flareRasterConfig(M, s) {
   return { N, G, sunMode, sun, traced: !!s.traced, maxW, maxH, div, upsample, maxTiles, numTris, primCap, tileListCap, itemCap, partCap, ctlList, ctlArgs, ctlTC, ctlTO, ctlPart, ctlItems, ctlMerge, buffers, passes, s };
 }
 
-function flareRasterGlsl(M, cfg) {
-  const s = cfg.s;
-  const bufDefs = cfg.buffers.map(([def], i) => `#define ${def} ${i}`).join('\n');
+function flareRasterGlsl(cfg) {
   return `// ===========================================================================
 // Lens flare: sparse-grid gather rasterizer (GLSL 4.30 compute), ported from the Lens flare
 // ghost lab. Include from the pass stubs, which define one FLARE_PASS_* each. Needs
@@ -86,7 +86,7 @@ function flareRasterGlsl(M, cfg) {
 // fade. Read it with flareUpsample() (flare_upsample.glsl) when FLARE_RES_DIV > 1. The lab displays
 // 1 - exp(-(scene + flare)); add it to your HDR colour before tonemapping.
 //
-// Model: ${M.NUM_GHOSTS} ghosts, grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
+// Settings: settings.glsl. Lens data: flare_data.glsl (LENS_ID picks the lens). Grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
 // ===========================================================================
 #ifndef FLARE_RASTER_GLSL
 #define FLARE_RASTER_GLSL
@@ -109,23 +109,9 @@ function flareRasterGlsl(M, cfg) {
 #define FLARE_CTL_MERGE ${cfg.ctlMerge}u     // merge work items: the split tiles
 #define FLARE_ITEM_CAP ${cfg.itemCap}u
 #define FLARE_PART_CAP ${cfg.partCap}u
-#define FLARE_COAT_MODE ${M.coatMode | 0}            // coating model the fit was made with (2 = multilayer table, 1 = single thin film, 0 = flat factor)
 
-// ---- Free to change
-// Grid vertices: 0 = from the polynomial fit (fast), 1 = exact trace through the lens surfaces
-// (the lab's "sparse grid (traced)" method: no fit error, costlier; needs the f32 data texture)
-#define FLARE_TRACED ${cfg.traced ? 1 : 0}
-#define FLARE_SUN_SCALE ${glslFloat(s.sunScale)}       // sun angular size multiplier
-#define FLARE_IRIS_RADIUS ${glslFloat(s.irisRadius)}     // mm (at most FLARE_IRIS_MAX_RADIUS)
-#define FLARE_BLADES ${glslFloat(s.blades)}          // iris blades (< 3 = circular)
-#define FLARE_INTENSITY ${glslFloat(s.exposure)}  // output scale (the lab's exposure)
-#define FLARE_VIS_LEVEL ${glslFloat(s.visLevel)}  // skip ghosts whose brightest zone stays below this output level
-${bufDefs}
-#ifndef FLARE_IMAGE
-#define FLARE_IMAGE flareImg
-#endif
-
-#include "/lib/flare/flare_data.glsl"
+#include "/lib/flare/flare_data.glsl"   // (includes settings.glsl)
+#define FLARE_IRIS_RADIUS (FLARE_IRIS_OPEN * FLARE_IRIS_MAX_RADIUS)   // mm
 
 #if FLARE_TRACED && FLARE_TEXTURE_F16
 #error "FLARE_TRACED needs the f32 data texture (lens positions and indices lose too much precision in f16)"
@@ -2037,10 +2023,7 @@ function flareUpsampleGlsl(cfg) {
 #ifndef FLARE_RES_DIV
 #define FLARE_RES_DIV ${cfg.div}       // must match the export (flare_raster.glsl)
 #endif
-// 0 nearest, 1 bilinear, 2 Catmull-Rom, 3 Catmull-Rom without overshoot, 4 cubic B-spline.
-// Bilinear is enough for a noise-free flare; the B-spline is the smoothest and hides the noise of
-// a sampled flare; Catmull-Rom is the sharpest.
-#define FLARE_UPSAMPLE ${cfg.upsample}
+#include "/lib/flare/settings.glsl"   // FLARE_UPSAMPLE
 
 vec4 flareCubicWeights(float f, bool bspline) {
   float f2 = f * f;
@@ -2102,18 +2085,25 @@ vec3 flareUpsample(sampler2D tex, vec2 fragCoord, vec2 viewSize) {
 }
 
 const flarePassName = (program, i) => (i === 0 ? program : `${program}_${String.fromCharCode(96 + i)}`);
-function flareStubs(cfg, program = 'prepare') {
-  return cfg.passes.map(([label, def, groups, desc], i) => {
+// cfgs: the raster config of every lens, in LENS_ID order
+function flareStubs(cfgs, program = 'prepare') {
+  return cfgs[0].passes.map(([label, def, groups, desc], i) => {
+    const size = g => `const ivec3 workGroups = ivec3(${g[0]}, ${g[1]}, 1);`;
+    const sizes = cfgs.map(cfg => cfg.passes[i][2]);
+    let dispatch;
+    if (!groups) dispatch = `// indirect dispatch: needs the line indirect.${flarePassName(program, i)} in shaders.properties`;
+    else if (sizes.every(g => `${g}` === `${groups}`)) dispatch = size(groups);
+    else dispatch = `#include "/lib/flare/settings.glsl"\n${sizes.map((g, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${size(g)}\n`).join('')}#endif`;
     return [`${flarePassName(program, i)}.csh`, `#version 430
-// Lens flare pass ${i + 1}/${cfg.passes.length}: ${label} (${desc})
+// Lens flare pass ${i + 1}/${cfgs[0].passes.length}: ${label} (${desc})
 #define ${def}
-${groups ? `const ivec3 workGroups = ivec3(${groups[0]}, ${groups[1]}, 1);` : `// indirect dispatch: needs the line indirect.${flarePassName(program, i)} in shaders.properties`}
+${dispatch}
 #include "/lib/flare/flare_raster.glsl"
 `];
   });
 }
 
-function flareProperties(cfg, texPath, tex, program = 'prepare') {
+function flareProperties(cfg, texPath, tex, buffers, program = 'prepare') {
   const type = tex.precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
   const fmt = tex.precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
   return `# Lens flare: merge into shaders.properties (Iris).
@@ -2124,26 +2114,37 @@ customTexture.flareData = ${texPath} TEXTURE_2D ${fmt} ${tex.width} ${tex.height
 image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true ${1 / cfg.div} ${1 / cfg.div}
 
 # Storage buffers (bytes); the binding indices are the FLARE_SSBO_* defines in lib/flare/flare_raster.glsl
-${cfg.buffers.map(([def, desc, bytes], i) => `# ${def}: ${desc}\nbufferObject.${i} = ${bytes}`).join('\n')}
+${buffers.map(([def, desc, bytes], i) => `# ${def}: ${desc}\nbufferObject.${i} = ${bytes}`).join('\n')}
 
 # Passes whose size bin scan computes: indirect.<pass> = <index of FLARE_SSBO_CTL> <byte offset>. REQUIRED: without these
 # lines the passes run with the wrong number of workgroups
-${cfg.passes.map(([, , , , offset], i) => (offset === undefined ? '' : `indirect.${flarePassName(program, i)} = 0 ${offset}\n`)).join('')}`;
+${cfg.passes.map(([, , , , offset], i) => (offset === undefined ? '' : `indirect.${flarePassName(program, i)} = 0 ${offset}\n`)).join('')}
+# Settings menu (settings.glsl; names in lang/en_us.lang). Add [FLARE] to the pack's screen= line, and the names of
+# the sliders line to the pack's own sliders= line
+screen.FLARE = ${FLARE_OPTIONS.join(' ')}
+# sliders = ${FLARE_SLIDERS.join(' ')}
+`;
 }
 
-function flareReadme(M, cfg, name, texPath) {
-  const mib = cfg.buffers.reduce((a, b) => a + b[2], 0) / 2 ** 20;
-  return `Lens flare for shader packs: ${name}
-Exported by the Lens flare ghost lab: ${M.NUM_GHOSTS} ghosts, grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
+function flareReadme(lenses, cfgs, buffers, texPath) {
+  const cfg = cfgs[0];
+  const mib = buffers.reduce((a, b) => a + b[2], 0) / 2 ** 20;
+  return `Lens flare for shader packs
+Exported by the Lens flare ghost lab: grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
+
+Lenses (the shader option LENS_ID)
+${lenses.map((l, id) => `  ${id}  ${l.name} (${l.summary})`).join('\n')}
 
 Contents (paths relative to the pack's shaders/ folder)
 ${[
-  [texPath, 'the model: fits, outlines, sun blur, lens (raw RGBA texture)'],
-  ['lib/flare/flare_data.glsl', 'texture layout and accessors (flareLookup, flarePoly, ...)'],
+  [texPath, 'the models of all lenses: fits, outlines, sun blur, lens (one raw RGBA texture)'],
+  ['lib/flare/settings.glsl', 'every setting, including LENS_ID'],
+  ['lib/flare/flare_data.glsl', 'per-lens constants, texture layout and accessors (flareLookup, flarePoly, ...)'],
+  ['lang/en_us.lang', 'names for the settings menu'],
   ['lib/flare/flare_data.json', 'the same layout as JSON'],
   ['lib/flare/flare_raster.glsl', 'the rasterizer: every pass, selected by FLARE_PASS_*'],
   ['lib/flare/flare_upsample.glsl', 'flareUpsample(): reads the flare image at screen resolution'],
-  ...flareStubs(cfg).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
+  ...flareStubs(cfgs).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
   ['flare_shaders.properties', 'lines to merge into shaders.properties'],
 ].map(([f, d]) => '  ' + f.padEnd(34) + d).join('\n')}
 
@@ -2175,15 +2176,21 @@ Using the result
   about occlusion: to hide it behind terrain, multiply FLARE_INTENSITY (or fEnergy in
   flareSetup) by a visibility factor, e.g. from the depth buffer at the sun's position.
 
-Settings (lib/flare/flare_raster.glsl)
-  Grid vertices: FLARE_TRACED = 0 evaluates the polynomial fit, 1 traces every vertex through
-  the lens surfaces (the lab's traced sparse grid: no fit error, slower vertex pass; needs the
-  f32 data texture). Both feed the same rasterizer.
-  Free to change: FLARE_TRACED, FLARE_SUN_SCALE, FLARE_IRIS_RADIUS (<= ${+M.LENS[M.IRIS_IDX][3].toFixed(3)} mm), FLARE_BLADES,
-  FLARE_INTENSITY, FLARE_VIS_LEVEL, FLARE_SSBO_* (with the bufferObject indices), FLARE_IMAGE.
+Settings (lib/flare/settings.glsl, also in Iris's shader options menu)
+  LENS_ID                which of the lenses above
+  FLARE_SUN_SCALE        sun angular size multiplier
+  FLARE_IRIS_OPEN        iris radius as a fraction of the lens's wide-open radius
+  FLARE_BLADES           iris blades (0 = circular)
+  FLARE_INTENSITY        output scale (the lab's exposure)
+  FLARE_VIS_LEVEL        skip ghosts whose brightest zone stays below this output level
+  FLARE_UPSAMPLE         0 nearest, 1 bilinear, 2 Catmull-Rom, 3 Catmull-Rom without overshoot, 4 B-spline
+  FLARE_TRACED           grid vertices: 0 = polynomial fit, 1 = traced through the lens surfaces (the lab's traced
+                         sparse grid: no fit error, slower vertex pass; needs an f32 export)
+  FLARE_SSBO_*, FLARE_IMAGE, FLARE_DATA   names and bindings, for fitting the passes into a pack (not in the menu)
   Flare image resolution (FLARE_RES_DIV), grid size, sun blur mode, screen limit and buffer sizes are
-  fixed by the export (they set the dispatch sizes in the .csh files and the size of flareImg):
-  export again from the lab to change them. FLARE_UPSAMPLE is free to change.
+  fixed by the export (they set the dispatch sizes and the size of flareImg): export again from the lab to
+  change them.
+  The texture and the buffers are sized for all the exported lenses together (the buffers for the largest).
 `;
 }
 
@@ -2252,20 +2259,99 @@ function makeZip(files) {
   return new Blob([...parts, ...central, end], { type: 'application/zip' });
 }
 
-// Everything for a shader pack, as [path, content] pairs (paths relative to shaders/)
-function buildFlarePack(M, degree, precision, name, settings) {
-  const texPath = `flare/flare_data_${precision}.bin`;
-  const ex = buildFlareExport(M, degree, precision, name, texPath);
-  const cfg = flareRasterConfig(M, settings);
-  const files = [
-    [texPath, ex.bin],
-    ['lib/flare/flare_data.glsl', ex.glsl],
-    ['lib/flare/flare_data.json', ex.json],
-    ['lib/flare/flare_raster.glsl', flareRasterGlsl(M, cfg)],
-    ['lib/flare/flare_upsample.glsl', flareUpsampleGlsl(cfg)],
-    ...flareStubs(cfg),
-    ['flare_shaders.properties', flareProperties(cfg, texPath, { precision, width: ex.width, height: ex.height })],
-    ['README.txt', flareReadme(M, cfg, name, texPath)],
+// ---- Settings menu -------------------------------------------------------------------------
+const FLARE_OPTIONS = ['LENS_ID', 'FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADES', 'FLARE_VIS_LEVEL', 'FLARE_UPSAMPLE', 'FLARE_TRACED'];
+const FLARE_SLIDERS = ['FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_VIS_LEVEL'];
+
+// The choices of an option: the presets and the exported value, sorted, as GLSL literals
+function flareChoices(value, presets, isInt) {
+  const text = x => {
+    const t = String(+(+x).toPrecision(6));
+    return isInt || /[.e]/.test(t) ? t : t + '.0';
+  };
+  return { value: text(value), choices: [...new Map([...presets, value].sort((a, b) => a - b).map(x => [text(x), x])).keys()] };
+}
+
+// [name, label, { value, choices }, comment, value names]
+function flareSettingList(lenses, s, precision) {
+  const fixed = (value, choices) => ({ value: String(value), choices: choices.map(String) });
+  return [
+    ['LENS_ID', 'Lens', fixed(s.lensId || 0, lenses.map((l, id) => id)), 'which exported lens',
+      lenses.map(l => `${l.name} (${l.summary})`)],
+    ['FLARE_INTENSITY', 'Flare intensity', flareChoices(s.exposure, [0.125, 0.25, 0.5, 0.71, 1, 1.41, 2, 4, 8].map(k => k * s.exposure)), 'output scale'],
+    ['FLARE_SUN_SCALE', 'Sun size', flareChoices(s.sunScale, [0, 0.5, 1, 1.5, 2, 3, 4, 6, 8]), 'sun angular size multiplier'],
+    ['FLARE_IRIS_OPEN', 'Iris opening', flareChoices(s.irisOpen, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]), 'fraction of the wide-open radius'],
+    ['FLARE_BLADES', 'Iris blades', flareChoices(s.blades, [0, 5, 6, 7, 8, 9, 10, 12]), 'fewer than 3 = circular'],
+    ['FLARE_VIS_LEVEL', 'Faint ghost cutoff', flareChoices(s.visLevel, [0, 0.25, 0.5, 1, 2, 4].map(k => k / 255)), 'ghosts below this output level are skipped'],
+    ['FLARE_UPSAMPLE', 'Flare upsampling', fixed(s.upsample ?? 4, [0, 1, 2, 3, 4]), 'used when the flare image is below screen resolution',
+      ['Nearest', 'Bilinear', 'Catmull-Rom', 'Catmull-Rom, no overshoot', 'B-spline']],
+    ['FLARE_TRACED', 'Grid vertices', fixed(s.traced && precision !== 'f16' ? 1 : 0, precision === 'f16' ? [0] : [0, 1]), 'traced needs the f32 texture',
+      ['Polynomial fit', 'Traced']],
   ];
-  return { files, ex, cfg };
+}
+
+function flareSettingsGlsl(cfg, settings) {
+  const options = settings.map(([name, , { value, choices }, comment]) => `#define ${name} ${value} // ${comment}. [${choices.join(' ')}]`);
+  return `// ===========================================================================
+// Lens flare settings. The defines with a [list] are options of the shader settings menu (Iris).
+// ===========================================================================
+${options.join('\n')}
+
+// ---- For fitting the passes into a pack (not menu options). Keep the bufferObject.<i> lines of
+// shaders.properties in step with the FLARE_SSBO_* binding indices, and the indirect.<pass> lines with FLARE_SSBO_CTL.
+${cfg.buffers.map(([def], i) => `#define ${def} ${i}`).join('\n')}
+#define FLARE_IMAGE flareImg
+#define FLARE_DATA flareData
+`;
+}
+
+function flareLang(settings) {
+  const lines = ['# Lens flare settings (merge into the pack\'s lang/en_us.lang)', 'screen.FLARE=Lens flare'];
+  for (const [name, label, { value, choices }, comment, names] of settings) {
+    lines.push(`option.${name}=${label}`, `option.${name}.comment=${comment[0].toUpperCase()}${comment.slice(1)}`);
+    if (name === 'FLARE_BLADES') lines.push(`value.${name}.0.0=Circle`);
+    if (names) choices.forEach(c => lines.push(`value.${name}.${c}=${names[+c]}`));
+  }
+  return lines.join('\n') + '\n';
+}
+
+// ---- The pack ------------------------------------------------------------------------------
+const FLARE_MAX_TEX_HEIGHT = 16384;
+
+// lenses: [{ M, name, summary }] in LENS_ID order. Everything for a shader pack, as [path, content] pairs (paths relative
+// to shaders/)
+function buildFlarePack(lenses, degree, precision, settings) {
+  const texPath = `flare/flare_data_${precision}.bin`;
+  const maxGhosts = Math.max(...lenses.map(l => l.M.NUM_GHOSTS));
+  let texels = 0;
+  const data = lenses.map(l => {
+    const ex = buildFlareExport(l.M, degree, precision, l.name);
+    const lens = { name: l.name, summary: l.summary, ...ex, texelBase: texels };
+    texels += ex.width * ex.height;
+    return lens;
+  });
+  const width = data[0].width, height = texels / width;
+  if (height > FLARE_MAX_TEX_HEIGHT) throw new Error(`the data texture would be ${height} rows (limit ${FLARE_MAX_TEX_HEIGHT}): export fewer lenses`);
+  const bin = new Uint8Array(data.reduce((n, l) => n + l.bin.byteLength, 0));
+  data.reduce((at, l) => { bin.set(new Uint8Array(l.bin), at); return at + l.bin.byteLength; }, 0);
+  const cfgs = lenses.map(l => flareRasterConfig(l.M, settings, maxGhosts));
+  // every buffer as large as the lens that needs most
+  const buffers = cfgs[0].buffers.map(([def, desc], i) => [def, desc, Math.max(...cfgs.map(cfg => cfg.buffers[i][2]))]);
+  // the raster's capacities are those of the largest lens too
+  const cfg = { ...cfgs[0], primCap: Math.max(...cfgs.map(c => c.primCap)) };
+  const list = flareSettingList(lenses, settings, precision);
+  const json = { texture: { width, height, precision }, lenses: data.map((l, id) => ({ id, texelBase: l.texelBase, ...l.manifest, texture: undefined })) };
+  const files = [
+    [texPath, bin],
+    ['lib/flare/settings.glsl', flareSettingsGlsl(cfg, list)],
+    ['lib/flare/flare_data.glsl', flareGlsl(data, precision, width, height, texPath)],
+    ['lib/flare/flare_data.json', JSON.stringify(json, null, 2)],
+    ['lib/flare/flare_raster.glsl', flareRasterGlsl(cfg)],
+    ['lib/flare/flare_upsample.glsl', flareUpsampleGlsl(cfg)],
+    ...flareStubs(cfgs),
+    ['lang/en_us.lang', flareLang(list)],
+    ['flare_shaders.properties', flareProperties(cfg, texPath, { precision, width, height }, buffers)],
+    ['README.txt', flareReadme(lenses, cfgs, buffers, texPath)],
+  ];
+  return { files, width, height, cfg };
 }

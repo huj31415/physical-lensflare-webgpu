@@ -474,3 +474,93 @@ small {
   border-radius: 4px;
   cursor: pointer
 }
+
+#expPopup {
+  position: fixed;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .35);
+  z-index: 11
+}
+
+#expPopup.show {
+  display: flex
+}
+
+#expCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(820px, 96vw);
+  max-height: 90vh;
+  padding: 12px 14px;
+  background: var(--panel);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .35);
+  backdrop-filter: blur(6px)
+}
+
+#expHead,
+#expFoot {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between
+}
+
+#expList {
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line)
+}
+
+.expDetails {
+  font-size: 12px;
+  opacity: .75
+}
+
+#expCount {
+  flex: 1
+}
+
+#expFoot label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 0
+}
+
+#exportPrec {
+  background: var(--panel);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font: inherit
+}
+
+#expError:empty {
+  display: none
+}
+
+#expClose,
+#expGo,
+.expLoad,
+.expRemove {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer
+}
+
+#expGo:disabled,
+.expLoad:disabled {
+  opacity: .5;
+  cursor: default
+}

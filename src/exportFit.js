@@ -2,6 +2,9 @@
 // exportFit.js — export the fitted lens model as a raw float texture (plus a GLSL include
 // and a JSON manifest) for use outside this page, e.g. in a Minecraft shader pack.
 //
+// buildFlareExport makes the data of one lens; flareGlsl describes the data of one or several lenses that follow each
+// other in one texture (the shader option LENS_ID picks one).
+//
 // Texture: RGBA, FLOAT (f32) or HALF_FLOAT (f16), little endian, EXPORT_TEX_WIDTH texels
 // wide. The data is one linear array of floats: float i lives in texel (i/4 % W, i/4 / W),
 // component i % 4. Every section starts on a texel boundary.
@@ -36,8 +39,8 @@ function floatToHalf(x) {
 }
 
 // Builds the export of model M (the ghosts as currently kept, brightest first) for one
-// polynomial degree. Returns { bin, glsl, json, width, height }.
-function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_${precision}.bin`) {
+// polynomial degree. Returns { bin, offsets, consts, manifest, width, height }.
+function buildFlareExport(M, degree, precision, name) {
   const deg = Math.max(1, Math.min(FIT_DEGREES, degree | 0));
   const T = ((deg + 1) * (deg + 2)) / 2;                // terms of total degree <= deg
   const tauTexels = Math.ceil((T + 1) / 4);             // tau terms + log(tau) upper clamp
@@ -133,7 +136,7 @@ function buildFlareExport(M, degree, precision, name, texPath = `${name}_flare_$
     ghosts: M.ghosts.map((s, g) => ({ index: g, surfaces: s, score: M.ghostScore ? M.ghostScore[g] : 0 })),
   };
 
-  return { bin, glsl: flareGlsl(name, precision, width, height, offsets, consts, texPath), json: JSON.stringify(manifest, null, 2), width, height };
+  return { bin, offsets, consts, manifest, width, height };
 }
 
 const glslFloat = x => {
@@ -141,20 +144,51 @@ const glslFloat = x => {
   return /[.eE]/.test(s) ? s : s + '.0';
 };
 
-function flareGlsl(name, precision, width, height, offsets, c, binName) {
+// The defines that depend on the fitted data of one lens
+function flareLensDefines({ name, offsets, consts: c, texelBase }) {
+  return `// ${name}
+#define FLARE_TEXEL_BASE ${texelBase}              // first texel of this lens in the data texture
+#define FLARE_NUM_GHOSTS ${c.NUM_GHOSTS}
+#define FLARE_NUM_CHANNELS ${c.NUM_CHANNELS}
+#define FLARE_GREEN_CHANNEL ${c.GREEN_CHANNEL}
+#define FLARE_NUM_ZONES ${c.NUM_ZONES}
+#define FLARE_D_THETA ${glslFloat(c.D_THETA)}
+#define FLARE_STEP_STRIDE ${c.STEP_STRIDE}
+#define FLARE_NUM_SURFACES ${c.NUM_SURFACES}
+#define FLARE_IRIS_IDX ${c.IRIS_IDX}
+#define FLARE_IRIS_MAX_RADIUS ${glslFloat(c.IRIS_MAX_RADIUS)}
+#define FLARE_PUPIL_RADIUS ${glslFloat(c.PUPIL_RADIUS)}
+#define FLARE_Z_SENSOR ${glslFloat(c.Z_SENSOR)}
+#define FLARE_FOCAL_LENGTH ${glslFloat(c.FOCAL_LENGTH)}
+#define FLARE_ROI ${glslFloat(c.ROI)}
+#define FLARE_COAT_MODE ${c.COAT_MODE}             // coating model of the fit (2 = multilayer table, 1 = single thin film, 0 = flat factor)
+#define FLARE_COAT_LUT_VEC4 ${c.COAT_LUT_VEC4}
+// Section offsets, in floats from FLARE_TEXEL_BASE (all multiples of 4)
+${Object.entries(offsets).map(([key, value]) => `#define FLARE_OFS_${key} ${value}`).join('\n')}
+// Spectral channels: wavelength, and what the channel adds to (R, G, B) per unit energy
+const float FLARE_CH_LAMBDA[FLARE_NUM_CHANNELS] = float[FLARE_NUM_CHANNELS](${c.WAVELENGTHS_NM.map(glslFloat).join(', ')});
+const vec3 FLARE_CH_RGB[FLARE_NUM_CHANNELS] = vec3[FLARE_NUM_CHANNELS](${c.CHANNEL_RGB.map(r => `vec3(${r.map(glslFloat).join(', ')})`).join(', ')});
+`;
+}
+
+// lenses: [{ name, offsets, consts, texelBase }] in LENS_ID order, all with the same precision and polynomial degree
+function flareGlsl(lenses, precision, width, height, binName) {
   const fmt = precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
   const type = precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
+  const c = lenses[0].consts;
+  const blocks = lenses.map((lens, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${flareLensDefines(lens)}`).join('');
   return `// ===========================================================================
-// ${name}: lens flare ghost model exported by the Lens flare ghost lab.
-// Data: ${binName}, a raw ${width} x ${height} RGBA ${type} texture (little endian, linear).
+// Lens flare ghost models exported by the Lens flare ghost lab:
+${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}`).join('\n')}
+// Data: ${binName}, a raw ${width} x ${height} RGBA ${type} texture (little endian, linear) with every lens.
 //
 // Loading it as a raw custom texture, for example (check your loader's documentation):
 //   Iris (shaders.properties):
 //     customTexture.flareData = ${binName} TEXTURE_2D ${fmt} ${width} ${height} RGBA ${type}
 //   OptiFine (shaders.properties):
 //     texture.composite.flareData = ${binName} TEXTURE_2D ${fmt} ${width} ${height} RGBA ${type}
-// Bind it to the sampler FLARE_DATA (define FLARE_DATA before including this file, default
-// flareData) with NEAREST filtering; everything is read with texelFetch.
+// Bind it to the sampler FLARE_DATA (settings.glsl, default flareData) with NEAREST filtering;
+// everything is read with texelFetch.
 //
 // Conventions (same as the lab):
 //  * Lens space: x right, y up on the sensor are mirrored (an image point at sensor (sx, sy)
@@ -170,53 +204,30 @@ function flareGlsl(name, precision, width, height, offsets, c, binName) {
 //    angular radius) so the ghost image moves by J u for a point u of the unit sun disk.
 // ===========================================================================
 
-#ifndef FLARE_DATA
-#define FLARE_DATA flareData
-#endif
+#include "/lib/flare/settings.glsl"
 
+// ---- The same for every lens
 #define FLARE_TEX_WIDTH ${width}
 #define FLARE_TEX_HEIGHT ${height}
 #define FLARE_TEXTURE_F16 ${precision === 'f16' ? 1 : 0}
-#define FLARE_NUM_GHOSTS ${c.NUM_GHOSTS}
-#define FLARE_NUM_CHANNELS ${c.NUM_CHANNELS}
-#define FLARE_GREEN_CHANNEL ${c.GREEN_CHANNEL}
-#define FLARE_NUM_ZONES ${c.NUM_ZONES}
-#define FLARE_D_THETA ${glslFloat(c.D_THETA)}
 #define FLARE_MASK_N ${c.MASK_N}
 #define FLARE_POLY_DEGREE ${c.POLY_DEGREE}
 #define FLARE_POLY_TERMS ${c.POLY_TERMS}
 #define FLARE_FIT_TEXELS ${c.FIT_TEXELS}
-#define FLARE_STEP_STRIDE ${c.STEP_STRIDE}
-#define FLARE_NUM_SURFACES ${c.NUM_SURFACES}
-#define FLARE_IRIS_IDX ${c.IRIS_IDX}
-#define FLARE_IRIS_MAX_RADIUS ${glslFloat(c.IRIS_MAX_RADIUS)}
-#define FLARE_PUPIL_RADIUS ${glslFloat(c.PUPIL_RADIUS)}
-#define FLARE_Z_SENSOR ${glslFloat(c.Z_SENSOR)}
-#define FLARE_FOCAL_LENGTH ${glslFloat(c.FOCAL_LENGTH)}
 #define FLARE_SENSOR_WIDTH ${glslFloat(c.SENSOR_WIDTH)}
-#define FLARE_ROI ${glslFloat(c.ROI)}
 #define FLARE_SUN_ANGULAR_RADIUS ${glslFloat(c.SUN_ANGULAR_RADIUS)}
-
-// Section offsets, in floats (all multiples of 4)
-#define FLARE_OFS_GHOSTS ${offsets.GHOSTS}
-#define FLARE_OFS_ZONES ${offsets.ZONES}
-#define FLARE_OFS_FITS ${offsets.FITS}
-#define FLARE_OFS_MASKS ${offsets.MASKS}
-#define FLARE_OFS_SUNJ ${offsets.SUNJ}
-#define FLARE_OFS_LENS ${offsets.LENS}
-#define FLARE_OFS_STEPS ${offsets.STEPS}
-#define FLARE_OFS_COATLUT ${offsets.COATLUT}
 #define FLARE_COAT_LUT_N ${c.COAT_LUT_N}
-#define FLARE_COAT_LUT_VEC4 ${c.COAT_LUT_VEC4}
 
-// Spectral channels: wavelength, and what the channel adds to (R, G, B) per unit energy
-const float FLARE_CH_LAMBDA[FLARE_NUM_CHANNELS] = float[FLARE_NUM_CHANNELS](${c.WAVELENGTHS_NM.map(glslFloat).join(', ')});
-const vec3 FLARE_CH_RGB[FLARE_NUM_CHANNELS] = vec3[FLARE_NUM_CHANNELS](${c.CHANNEL_RGB.map(r => `vec3(${r.map(glslFloat).join(', ')})`).join(', ')});
+// ---- The fitted data of the lens LENS_ID picks
+${blocks}#else
+#error "LENS_ID is not one of the exported lenses"
+#endif
 
 uniform sampler2D FLARE_DATA;
 
-// texel k of the linear data
+// texel k of the data of this lens
 vec4 flareTexel(int k) {
+  k += FLARE_TEXEL_BASE;
   return texelFetch(FLARE_DATA, ivec2(k % FLARE_TEX_WIDTH, k / FLARE_TEX_WIDTH), 0);
 }
 // float i of the linear data
@@ -375,9 +386,10 @@ function downloadBlob(data, filename, type) {
 }
 
 // One zip for a shader pack: data texture + GLSL (accessors and the compute rasterizer) + passes
-function exportFlareFiles(M, degree, precision, lensName, settings) {
-  const name = (lensName || 'lens').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'lens';
-  const pack = buildFlarePack(M, degree, precision, name, settings);
-  downloadBlob(makeZip(pack.files.map(([path, data]) => ['shaders/' + path, data])), `${name}_flare_${precision}.zip`, 'application/zip');
+function exportFlareFiles(lenses, degree, precision, settings) {
+  const pack = buildFlarePack(lenses, degree, precision, settings);
+  const stem = lenses.length > 1 ? `${lenses.length}_lenses`
+    : lenses[0].name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'lens';
+  downloadBlob(makeZip(pack.files.map(([path, data]) => ['shaders/' + path, data])), `${stem}_flare_${precision}.zip`, 'application/zip');
   return pack;
 }

@@ -117,13 +117,7 @@
         <label>Zones<input type="number" id="zcount" min="2" max="48" step="1" value="17" disabled></label>
       </div>
       <button id="bench">Benchmark all methods</button>
-      <div class="row" style="display:none">
-        <button id="exportFit">Export for shader pack</button>
-        <select id="exportPrec">
-          <option value="f32" selected>f32</option>
-          <option value="f16">f16</option>
-        </select>
-      </div>
+      <button id="exportFit" title="Choose which of the lenses fitted in this visit go into the shader pack">Export for shader pack…</button>
       <div id="info">Starting...</div>
       <br>
     </div>
@@ -165,6 +159,21 @@
       <div id="catList"></div>
     </div>
   </div>
+  <div id="expPopup">
+    <div id="expCard">
+      <div id="expHead"><b>Export for shader pack</b><button id="expClose" title="Close (Esc)">&times;</button></div>
+      <small>Lenses fitted since the page was opened (one per lens and size; not kept after leaving). Tick those to include.</small>
+      <div id="expList"></div>
+      <small id="expGlobal"></small>
+      <small id="expError"></small>
+      <div id="expFoot"><span id="expCount"></span>
+        <label title="Precision of the data texture. f16 is half the size; traced grid vertices need f32">Texture <select id="exportPrec">
+            <option value="f32" selected>f32</option>
+            <option value="f16">f16</option>
+          </select></label>
+        <button id="expGo">Download zip</button></div>
+    </div>
+  </div>
   <div id="lensPopup">
     <div id="lensCard">
       <div id="lensHead"><b>Lens drawing</b><button id="lensClose" title="Close (Esc)">&times;</button></div>
@@ -192,6 +201,7 @@
   <script src="src/main.js"></script>
   <script src="src/lensView.js"></script>
   <script src="src/lensCatalog.js"></script>
+  <script src="src/exportUI.js"></script>
 </body>
 
 </html>
