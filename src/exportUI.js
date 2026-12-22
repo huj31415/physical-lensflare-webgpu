@@ -3,9 +3,10 @@
 //
 // Every fit is kept in memory (not stored: it is lost on reload), one per lens and size: the lens as it is and the
 // same lens scaled to the 70° field of view are two entries. Fitting a lens again with other settings replaces its
-// entry. loadLens (main.js) reuses an entry whose configuration is the one asked for.
+// entry. loadLens (main.js) reuses an entry whose configuration is the one asked for. An entry also has its own
+// "keep brightest ghosts" share: the slider shows and changes the one of the loaded lens.
 // ===========================================================================
-const sessionFits = new Map();        // key -> { config, model }
+const sessionFits = new Map();        // key -> { config, model, keep (%) }
 const exportSkipped = new Set();      // keys unticked in the popup
 
 const sessionFitKey = config => `${config.fov70 ? 'scaled' : 'native'}\u0000${config.lens}`;
@@ -15,23 +16,31 @@ function sessionFitLoad(config, roi) {
   const entry = sessionFits.get(sessionFitKey(config));
   return entry && JSON.stringify(entry.config) === JSON.stringify(config) && entry.model.roi >= roi - 0.5 ? entry.model : null;
 }
-function sessionFitSave(config, model) {
-  sessionFits.set(sessionFitKey(config), { config, model });
+// Stores a fit and returns its ghost share: the one the entry it replaces had, else `keep` (what the slider shows)
+function sessionFitSave(config, model, keep) {
+  const key = sessionFitKey(config);
+  const entry = { config, model, keep: sessionFits.get(key)?.keep ?? keep };
+  sessionFits.set(key, entry);
+  return entry.keep;
+}
+function sessionFitSetKeep(config, keep) {
+  const entry = sessionFits.get(sessionFitKey(config));
+  if (entry) entry.keep = keep;
 }
 
 const coatingName = model => (model.coatMode === 0 ? 'no coating' : model.coatMode === 1 ? 'single-layer coating' : model.coatName);
 
 // What the popup and the shader menu say about one cached fit
-function describeFit({ config, model }) {
+function describeFit({ config, model, keep }) {
   const index = pbrtDatStrings.indexOf(config.lens);
   const size = config.fov70 ? '70° FOV' : 'native size';
   const name = `${lensLabel(config.lens, index).replace(/^\d+\.\s*/, '')} [${size}]`;
-  const M = subsetGhosts(model, getVal('keep') / 100);
+  const M = subsetGhosts(model, keep / 100);
   return {
     index, name, M,
     summary: `${M.NUM_GHOSTS} ghosts, ${coatingName(model)}`,
     details: [
-      `${M.NUM_GHOSTS} of ${model.ranking.length} ghosts`,
+      `${M.NUM_GHOSTS} of ${model.ranking.length} ghosts (brightest ${keep} %)`,
       `${model.NUM_SURFACES} surfaces`,
       `focal length ${model.FOCAL_LENGTH.toFixed(1)} mm`,
       coatingName(model),
@@ -69,7 +78,7 @@ function renderExport() {
     `<div class="catAct"><button class="expLoad" title="Set the controls to this fit and load it, to adjust its settings"${isBusy ? ' disabled' : ''}>Load</button>` +
     '<button class="expRemove" title="Drop this fit from the list">Remove</button></div></div>').join('');
   $('expGlobal').textContent = `For every lens, from the current controls: polynomial degree ${getVal('deg')}, grid ${getVal('grid')}, ` +
-    `brightest ${getVal('keep')} % of the ghosts, flare image 1/${getVal('gres')} resolution. ` +
+    `flare image 1/${getVal('gres')} resolution. ` +
     'Sun size, iris, blades, intensity and upsampling start at their current values and can be changed in the shader menu.';
   updateExportCount();
 }

@@ -55,7 +55,11 @@ for (const [id] of SLIDERS) {
 }
 
 // Culling by rank changes which ghosts live on the GPU, so it is applied when the slider is released
-$('keep').onchange = () => applyGhostKeep();
+// (each fit of this visit remembers its own share, see exportUI.js)
+$('keep').onchange = () => {
+  if (appliedFit) sessionFitSetKeep(appliedFit, getVal('keep'));
+  applyGhostKeep();
+};
 $('grid').addEventListener('input', () => ensureVertBuffer());
 
 $('title').onclick = () => $('settings').classList.toggle('hidden');
@@ -427,7 +431,8 @@ async function loadLens(index) {
       setFitProgress(1, 'Uploading');
       if (cacheKey) fitCacheSave(cacheKey, model);   // in the background
     }
-    sessionFitSave(config, model);
+    $('keep').value = sessionFitSave(config, model, getVal('keep'));
+    updateLabel('keep');
     fullModel = model;
     lensIndex = index;
     appliedFit = config;
