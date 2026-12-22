@@ -111,6 +111,18 @@ function solveLinearSystem(A, Y, n, m) {
   return Y;
 }
 
+// Solves the normal equations (A, Y) of the degree-5 basis for every degree 1..5 separately and hands each solution on
+function solveDegrees(A, Y, ridge, store) {
+  for (let d = 1; d <= FIT_DEGREES; d++) {
+    const nd = (d + 1) * (d + 2) / 2;
+    const Ad = Array.from({ length: nd }, (_, i) => Float64Array.from(A[i].subarray(0, nd)));
+    const Yd = Array.from({ length: nd }, (_, i) => Float64Array.from(Y[i]));
+    for (let i = 0; i < nd; i++) Ad[i][i] += ridge;
+    solveLinearSystem(Ad, Yd, nd, POLY_OUTPUTS);
+    store(d, Yd, nd);
+  }
+}
+
 // ---- Polynomial + mask fit ---------------------------------------------------
 // Per ghost and zone (light angle) we store:
 //  * the pupil bounding box [u0,u1]x[v0,v1] and validity,
@@ -132,9 +144,49 @@ function pupilRegion(M, dx, dz) {
   return [Math.min(-R, -R - shift), Math.max(R, R - shift), -R, R];
 }
 
+// The valid rays of one connected part of the traced cells of a scan grid (cells up to PART_GAP apart are connected, and
+// so are mirror images in v, which the rotational symmetry pairs up): the part with the most of them inside the box `near`
+// (else the closest to its centre), or without it the one with the most visible ones.
+function choosePart(cells, nx, ny, near) {
+  const done = new Uint8Array(cells.length);
+  let best = [], bestRank = null;
+  for (let start = 0; start < cells.length; start++) {
+    if (!cells[start] || done[start]) continue;
+    const part = [], stack = [start];
+    done[start] = 1;
+    while (stack.length) {
+      const k = stack.pop(), a = Math.floor(k / ny), b = k % ny;
+      if (cells[k].valid) part.push(cells[k]);
+      for (const bc of [b, ny - 1 - b]) {
+        for (let i = Math.max(0, a - PART_GAP); i <= Math.min(nx - 1, a + PART_GAP); i++) {
+          for (let j = Math.max(0, bc - PART_GAP); j <= Math.min(ny - 1, bc + PART_GAP); j++) {
+            const q = i * ny + j;
+            if (cells[q] && !done[q]) { done[q] = 1; stack.push(q); }
+          }
+        }
+      }
+    }
+    if (!part.length) continue;
+    let rank;
+    if (near) {
+      const cu = (near[0] + near[1]) / 2, cv = (near[2] + near[3]) / 2;
+      rank = [part.filter(h => h.u >= near[0] && h.u <= near[1] && h.v >= near[2] && h.v <= near[3]).length,
+        -Math.min(...part.map(h => Math.hypot(h.u - cu, h.v - cv)))];
+    } else {
+      rank = [part.filter(h => h.seen).length, part.length];
+    }
+    if (!bestRank || rank[0] > bestRank[0] || (rank[0] === bestRank[0] && rank[1] > bestRank[1])) { best = part; bestRank = rank; }
+  }
+  return best;
+}
+
 // Bounding box (on the launch plane) of all rays that reach the sensor region of interest.
 // win = [u0, u1, v0, v1] restricts the search to a window (seeded scan; null if nothing is found there).
-function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0) {
+// The rays can trace through in separate parts of the launch plane (e.g. a central disc and a ring, with total internal
+// reflection in between). One polynomial per zone cannot span such a break and zones are blended with each other, so the
+// box holds one part only: the one around `near` (the box of a neighbouring zone), else the one with the most rays on the
+// visible part of the sensor. Gaps from vignetting alone do not count: the mapping is continuous across them.
+function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0, near = null) {
   const [pu0, pu1, pv0, pv1] = pupilRegion(M, dx, dz);
   const R = M.PUPIL_RADIUS;
   let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity, n = 0;
@@ -143,14 +195,18 @@ function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0) {
     const nx = Math.max(1, Math.min(96, Math.ceil((xb - xa) / step - 1e-9)));
     const ny = Math.max(1, Math.min(96, Math.ceil((yb - ya) / step - 1e-9)));
     const sx = (xb - xa) / nx, sy = (yb - ya) / ny;
+    const hits = new Array(nx * ny).fill(null);
     for (let a = 0; a < nx; a++) {
       for (let b = 0; b < ny; b++) {
         const u = xa + (a + 0.5) * sx, v = ya + (b + 0.5) * sy;
-        if (!isValid(traceCPU(M, seq, M.GCH, u, v, dx, 0, dz))) continue;
-        n++;
-        u0 = Math.min(u0, u); u1 = Math.max(u1, u);
-        v0 = Math.min(v0, v); v1 = Math.max(v1, v);
+        const r = traceCPU(M, seq, M.GCH, u, v, dx, 0, dz);
+        if (r) hits[a * ny + b] = { u, v, valid: isValid(r), seen: Math.hypot(r[0], r[1]) <= VIS_RADIUS_MM };
       }
+    }
+    for (const { u, v } of choosePart(hits, nx, ny, near)) {
+      n++;
+      u0 = Math.min(u0, u); u1 = Math.max(u1, u);
+      v0 = Math.min(v0, v); v1 = Math.max(v1, v);
     }
   };
 
@@ -171,6 +227,8 @@ function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0) {
   }
   if (n < 3) return null;
 
+  // the refining scans stay on the part found above
+  if (!near) near = [u0, u1, v0, v1];
   for (let it = 0; it < REFINE_ITERS; it++) {
     const xa = Math.max(pu0, u0 - 1.5 * step), xb = Math.min(pu1, u1 + 1.5 * step);
     const ya = Math.max(pv0, v0 - 1.5 * step), yb = Math.min(pv1, v1 + 1.5 * step);
@@ -390,19 +448,13 @@ function fitZone(M, g, m, tr) {
     M.coefs.set(J || [0, 0, 0, 0], M.sunJBase + zoneIdx * M.SUN_J_FLOATS + c * 4);
 
     const ridge = 1e-6 * Math.max(count, 1);
-    for (let d = 1; d <= FIT_DEGREES; d++) {
-      const nd = (d + 1) * (d + 2) / 2;
-      const Ad = Array.from({ length: nd }, (_, i) => Float64Array.from(A[i].subarray(0, nd)));
-      const Yd = Array.from({ length: nd }, (_, i) => Float64Array.from(Y[i]));
-      for (let i = 0; i < nd; i++) Ad[i][i] += ridge;
-      solveLinearSystem(Ad, Yd, nd, POLY_OUTPUTS);
-
+    solveDegrees(A, Y, ridge, (d, Yd, nd) => {
       const base = ((zoneIdx * M.NCH + c) * FIT_DEGREES + (d - 1)) * FIT_STRIDE;
       for (let o = 0; o < POLY_OUTPUTS; o++) {
         for (let t = 0; t < nd; t++) M.coefs[base + o * POLY_TERMS + t] = Yd[t][o];
       }
       M.coefs[base + 105] = Math.log(Math.max(tauMax, 1e-12) * 1.25);   // upper clamp of log(tau)
-    }
+    });
   }
   if (greenSamples < 8) return false;
 
@@ -428,9 +480,9 @@ async function findZoneBoxes(M, nZcap, auto, dTheta, onProgress) {
       lastYield = performance.now();
     }
   };
-  const scanAt = (g, m, win, cell) => {
+  const scanAt = (g, m, win, cell, near) => {
     const th = m * dTheta;
-    return scanPupilBox(M, M.GHOST_STEPS[g], Math.sin(th), Math.cos(th), strict, win, cell);
+    return scanPupilBox(M, M.GHOST_STEPS[g], Math.sin(th), Math.cos(th), strict, win, cell, near);
   };
   // Search zone m of ghost g around the box of zone m - dir * gap
   const seeded = (g, m, dir, gap) => {
@@ -441,7 +493,7 @@ async function findZoneBoxes(M, nZcap, auto, dTheta, onProgress) {
     const p2 = p2t && !p2t.syn ? p2t.box : null;
     const cell = SEED_CELL_FRAC * Math.min(prev.box[1] - prev.box[0], prev.box[3] - prev.box[2]);
     for (const wide of [false, true]) {
-      const box = scanAt(g, m, seedWindow(prev.box, p2, gap, R, wide), cell);
+      const box = scanAt(g, m, seedWindow(prev.box, p2, gap, R, wide), cell, prev.box);
       if (box) return box;
     }
     return null;
@@ -493,8 +545,44 @@ async function findZoneBoxes(M, nZcap, auto, dTheta, onProgress) {
   return { tracks, nZ };
 }
 
-// Zone n of ghost g synthesised from its neighbour tr.src (see END_BISECT_STEPS): the fit is extrapolated from the two
-// zones on that side and the outline mask closes where the rays really leave the ghost. Returns false if the source
+// The shader blends the source zone and the synthetic one at the same normalised pupil coordinate q, so the synthetic
+// polynomial is the source one plus (ray(q, f) - ray(q, 0)) / f: exact (up to the source fit) a fraction f of the way, and
+// moving on with the light up to where the ghost vanishes. ray(q, f) comes from the exact trace; only rays that are inside
+// the ghost at the source zone count, as the outline mask closes from there.
+function syntheticMotion(M, iS, iN, rayAt, f) {
+  const N = 2 * FIT_N;
+  const nodes = Array.from({ length: N }, (_, i) => Math.cos(Math.PI * (i + 0.5) / N));
+  for (let c = 0; c < M.NCH; c++) {
+    const A = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_TERMS));
+    const Y = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_OUTPUTS));
+    let count = 0;
+    for (const qu of nodes) {
+      for (const qv of nodes) {
+        if (maskAtCPU(M, iS, qu, qv) > 1) continue;
+        const r0 = rayAt(c, qu, qv, 0), r1 = rayAt(c, qu, qv, f);
+        if (!r0 || !r1 || r0[5] <= 0 || r1[5] <= 0 || r1[4] > FIT_RHO_MAX) continue;
+        const row = chebBasis2D(qu, qv);
+        const vals = [0, 1, 2, 3].map(k => (r1[k] - r0[k]) / f);
+        vals.push(Math.log(Math.max(r1[5], 1e-12) / Math.max(r0[5], 1e-12)) / f);
+        for (let i = 0; i < POLY_TERMS; i++) {
+          for (let j = 0; j < POLY_TERMS; j++) A[i][j] += row[i] * row[j];
+          for (let o = 0; o < POLY_OUTPUTS; o++) Y[i][o] += row[i] * vals[o];
+        }
+        count++;
+      }
+    }
+    if (!count) continue;
+    solveDegrees(A, Y, 1e-4 * count, (d, Yd, nd) => {
+      const base = ((iN * M.NCH + c) * FIT_DEGREES + (d - 1)) * FIT_STRIDE;
+      for (let o = 0; o < POLY_OUTPUTS; o++) {
+        for (let t = 0; t < nd; t++) M.coefs[base + o * POLY_TERMS + t] += Yd[t][o];
+      }
+    });
+  }
+}
+
+// Zone n of ghost g synthesised from its neighbour tr.src (see END_BISECT_STEPS): the fit follows the rays of the source
+// zone on towards the new light angle (see syntheticMotion) and the outline mask closes where they really leave the ghost. Returns false if the source
 // zone has no fit.
 function makeSyntheticZone(M, g, n, tr, tracks) {
   const NZ = M.NUM_ZONES, src = tr.src, prv = src - tr.dir;
@@ -517,14 +605,9 @@ function makeSyntheticZone(M, g, n, tr, tracks) {
   }
   M.zones.set([...box, 1, zS[5], 0, 0], iN * 8);
 
-  // polynomial fits: terms extrapolated, log(tau) clamp copied
-  const per = M.NCH * FIT_DEGREES;
-  for (let b = 0; b < per; b++) {
-    const bS = (iS * per + b) * FIT_STRIDE, bN = (iN * per + b) * FIT_STRIDE, bP = (iP * per + b) * FIT_STRIDE;
-    for (let k = 0; k < FIT_STRIDE; k++) {
-      M.coefs[bN + k] = extrapolate && k < POLY_OUTPUTS * POLY_TERMS ? 2 * M.coefs[bS + k] - M.coefs[bP + k] : M.coefs[bS + k];
-    }
-  }
+  // polynomial fits and log(tau) clamps start as the source zone's; the motion of the rays is added below
+  const per = M.NCH * FIT_DEGREES * FIT_STRIDE;
+  M.coefs.copyWithin(iN * per, iS * per, (iS + 1) * per);
   // sun blur Jacobians copied
   const jS = M.sunJBase + iS * M.SUN_J_FLOATS, jN = M.sunJBase + iN * M.SUN_J_FLOATS;
   for (let k = 0; k < M.SUN_J_FLOATS; k++) M.coefs[jN + k] = M.coefs[jS + k];
@@ -534,11 +617,16 @@ function makeSyntheticZone(M, g, n, tr, tracks) {
   const mS = M.maskBase + iS * MASK_N * MASK_N, mN = M.maskBase + iN * MASK_N * MASK_N;
   const seq = M.GHOST_STEPS[g], roi = M.roi;
   const th0 = src * M.D_THETA;
+  // the ray at normalised pupil coordinate (qu, qv) a fraction f of the way to the new zone, the box moving along
+  const rayAt = (ch, qu, qv, f) => {
+    const th = th0 + tr.dir * f * M.D_THETA;
+    const [u0, u1, v0, v1] = [0, 1, 2, 3].map(k => zS[k] + f * (box[k] - zS[k]));
+    return traceCPU(M, seq, ch, (u0 + u1) * 0.5 + (u1 - u0) * 0.5 * qu, (v0 + v1) * 0.5 + (v1 - v0) * 0.5 * qv,
+      Math.sin(th), 0, Math.cos(th));
+  };
+  let lastExit = 0;   // how far (fraction of the step) the longest-living ray stays in the ghost
   const rhoAt = (i, j, f) => {
-    const th = th0 + tr.dir * f * M.D_THETA, dx = Math.sin(th), dz = Math.cos(th);
-    const u = zS[0] + f * (box[0] - zS[0]), u1 = zS[1] + f * (box[1] - zS[1]);
-    const v = zS[2] + f * (box[2] - zS[2]), v1 = zS[3] + f * (box[3] - zS[3]);
-    const r = traceCPU(M, seq, M.GCH, u + (u1 - u) * i / (MASK_N - 1), v + (v1 - v) * j / (MASK_N - 1), dx, 0, dz);
+    const r = rayAt(M.GCH, i * 2 / (MASK_N - 1) - 1, j * 2 / (MASK_N - 1) - 1, f);
     return r ? Math.max(r[4], Math.hypot(r[0], r[1]) / roi) : MASK_RHO_CAP;
   };
   for (let j = 0; j < MASK_N; j++) {
@@ -554,12 +642,14 @@ function makeSyntheticZone(M, g, n, tr, tracks) {
           const mid = (lo + hi) / 2;
           if (rhoAt(i, j, mid) <= 1) lo = mid; else hi = mid;
         }
+        lastExit = Math.max(lastExit, lo);
         const fq = Math.max(lo, END_MIN_FRACTION);
         value = Math.min(rho0 + SYN_MASK_MAX_RAISE, rho0 + (1 - rho0) / fq + 1e-3);
       }
       M.coefs[mN + j * MASK_N + i] = value;
     }
   }
+  syntheticMotion(M, iS, iN, rayAt, Math.max(SYN_MIN_FRACTION, SYN_FIT_FRACTION * lastExit));
   return true;
 }
 

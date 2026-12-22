@@ -21,7 +21,6 @@
           <option value="3" selected>Sparse ray grid, polynomial vertices</option>
         </select></label>
       <label>Lens<select id="lensSel"></select></label>
-      <button id="refit" disabled title="The lens, 70° scaling, Abbe numbers, wavelengths, coating and zone settings are baked into the fit. Changing them does not refit by itself: this button applies all pending changes at once.">Refit (nothing to apply)</button>
       <label
         title="A .dat file (radius thickness N aperture [Abbe number]), a .fx file, or a LensVisualizer lens data file (*.data.ts, one lens per zoom station)">Load
         lens file (.dat, .fx, .data.ts)<input type="file" id="lensFile" accept=".dat,.fx,.txt,.ts"></label>
@@ -30,6 +29,7 @@
         <button id="lensSave" title="Download the loaded lens prescription as a .dat file">Download .dat</button>
       </div>
       <button id="catBrowse" hidden title="Search lens prescriptions by brand, focal length, patent year, mount and format, and add one to the Lens list">Browse lens catalog</button>
+      <button id="lensView" title="Side view of the loaded lens with the path of the light; follows the sun, iris and isolate ghost sliders">Show lens plot</button>
       <div class="row">
         <label
           title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Needs a refit (button below the Lens list)"><input
@@ -53,7 +53,7 @@
           <option value="flat">None (flat 15% of the Fresnel reflectance)</option>
           <option value="single" selected>Single quarter-wave layer (analytic)</option>
         </select></label>
-      <button id="lensView" title="Side view of the loaded lens with the path of the light; follows the sun, iris and isolate ghost sliders">Show lens plot</button>
+      <button id="refit" disabled title="Apply all pending changes requiring refit">Refit (nothing to apply)</button>
       <label>View<select id="view">
           <option value="0">Selected method</option>
           <option value="1">Ground truth</option>

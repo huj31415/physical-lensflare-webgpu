@@ -63,6 +63,9 @@ const SEED_CELL_FRAC = 0.35;     // ...but at most this fraction of the neighbou
 const END_BISECT_STEPS = 6;
 const END_MIN_FRACTION = 1 / 32;
 const SYN_MASK_MAX_RAISE = 100;
+const SYN_FIT_FRACTION = 0.6;    // the synthetic zone's fit is exact this far (of the longest-living ray) into the step...
+const SYN_MIN_FRACTION = 0.1;    // ...but at least this fraction of it
+const PART_GAP = 2;              // pupil box search: scan cells this far apart still belong to one part of the traced region
 
 const FIT_N = 16;           // Chebyshev nodes per axis for the least-squares fit
 const FIT_GRAD_FLOOR = 0.1; // fit weight 1 / (floor^2 + gradient^2): floor as a fraction of the median sensor gradient
