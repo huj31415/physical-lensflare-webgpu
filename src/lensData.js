@@ -267,7 +267,7 @@ function formatPBRT(name, subtitle, key, zoom, st, rows) {
   const f = pbrtFmt;
   const where = zoom ? ` @ ${st.efl.toFixed(1)} mm${st.fNumber ? ` f/${st.fNumber}` : ''}${st.label ? ` (${pbrtClean(st.label)})` : ''}` : '';
   const lines = [`# ${pbrtClean(name)}${subtitle ? ', ' + pbrtClean(subtitle) : ''}${where}`];
-  lines.push(`# converted from lens data (LensDataV2) ${key ? `"${key}"` : ''}; stop radius ${f(st.stopSd)} mm (${st.how}); focal length ${f(st.efl)} mm`);
+  lines.push(`# converted from lens data ${key ? `"${key}"` : ''}; stop radius ${f(st.stopSd)} mm (${st.how}); focal length ${f(st.efl)} mm`);
   const n = st.notes || {};
   if (n.asphere && n.asphere.length) lines.push(`# aspheric terms ignored (spherical on the vertex radius) on surface(s) ${n.asphere.join(', ')}`);
   if (n.diffractive && n.diffractive.length) lines.push(`# diffractive phase ignored on surface(s) ${n.diffractive.join(', ')}`);
