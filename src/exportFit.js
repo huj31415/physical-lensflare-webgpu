@@ -145,9 +145,10 @@ const glslFloat = x => {
 };
 
 // The defines that depend on the fitted data of one lens
-function flareLensDefines({ name, offsets, consts: c, texelBase }) {
+function flareLensDefines({ name, offsets, consts: c, height, texPath }) {
   return `// ${name}
-#define FLARE_TEXEL_BASE ${texelBase}              // first texel of this lens in the data texture
+// Data: ${texPath}
+#define FLARE_TEX_HEIGHT ${height}
 #define FLARE_NUM_GHOSTS ${c.NUM_GHOSTS}
 #define FLARE_NUM_CHANNELS ${c.NUM_CHANNELS}
 #define FLARE_GREEN_CHANNEL ${c.GREEN_CHANNEL}
@@ -162,7 +163,7 @@ function flareLensDefines({ name, offsets, consts: c, texelBase }) {
 #define FLARE_ROI ${glslFloat(c.ROI)}
 #define FLARE_COAT_MODE ${c.COAT_MODE}             // coating model of the fit (2 = multilayer table, 1 = single thin film, 0 = flat factor)
 #define FLARE_COAT_LUT_VEC4 ${c.COAT_LUT_VEC4}
-// Section offsets, in floats from FLARE_TEXEL_BASE (all multiples of 4)
+// Section offsets, in floats (all multiples of 4)
 ${Object.entries(offsets).map(([key, value]) => `#define FLARE_OFS_${key} ${value}`).join('\n')}
 // Spectral channels: wavelength, and what the channel adds to (R, G, B) per unit energy
 const float FLARE_CH_LAMBDA[FLARE_NUM_CHANNELS] = float[FLARE_NUM_CHANNELS](${c.WAVELENGTHS_NM.map(glslFloat).join(', ')});
@@ -170,22 +171,23 @@ const vec3 FLARE_CH_RGB[FLARE_NUM_CHANNELS] = vec3[FLARE_NUM_CHANNELS](${c.CHANN
 `;
 }
 
-// lenses: [{ name, offsets, consts, texelBase }] in LENS_ID order, all with the same precision and polynomial degree
-function flareGlsl(lenses, precision, width, height, binName) {
+// lenses: [{ name, offsets, consts, height, texPath }] in LENS_ID order, all with the same precision and polynomial degree
+function flareGlsl(lenses, precision, width) {
   const fmt = precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
   const type = precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
-  const c = lenses[0].consts;
+  const c = lenses[0].consts, first = `${lenses[0].texPath} TEXTURE_2D ${fmt} ${width} ${lenses[0].height} RGBA ${type}`;
   const blocks = lenses.map((lens, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${flareLensDefines(lens)}`).join('');
   return `// ===========================================================================
 // Lens flare ghost models exported by the Lens flare ghost lab:
-${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}`).join('\n')}
-// Data: ${binName}, a raw ${width} x ${height} RGBA ${type} texture (little endian, linear) with every lens.
+${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}\n//     ${l.texPath}, ${width} x ${l.height}`).join('\n')}
+// Data: one raw RGBA ${type} texture per lens (little endian, linear). Only the one of the selected lens is loaded.
 //
 // Loading it as a raw custom texture, for example (check your loader's documentation):
 //   Iris (shaders.properties):
-//     customTexture.flareData = ${binName} TEXTURE_2D ${fmt} ${width} ${height} RGBA ${type}
+//     customTexture.flareData = ${first}
 //   OptiFine (shaders.properties):
-//     texture.composite.flareData = ${binName} TEXTURE_2D ${fmt} ${width} ${height} RGBA ${type}
+//     texture.composite.flareData = ${first}
+// (inside #if LENS_ID == 0; see flare_shaders.properties for all of them)
 // Bind it to the sampler FLARE_DATA (settings.glsl, default flareData) with NEAREST filtering;
 // everything is read with texelFetch.
 //
@@ -207,7 +209,6 @@ ${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}`).join('\n')}
 
 // ---- The same for every lens
 #define FLARE_TEX_WIDTH ${width}
-#define FLARE_TEX_HEIGHT ${height}
 #define FLARE_TEXTURE_F16 ${precision === 'f16' ? 1 : 0}
 #define FLARE_MASK_N ${c.MASK_N}
 #define FLARE_POLY_DEGREE ${c.POLY_DEGREE}
@@ -224,9 +225,8 @@ ${blocks}#else
 
 uniform sampler2D FLARE_DATA;
 
-// texel k of the data of this lens
+// texel k of the data
 vec4 flareTexel(int k) {
-  k += FLARE_TEXEL_BASE;
   return texelFetch(FLARE_DATA, ivec2(k % FLARE_TEX_WIDTH, k / FLARE_TEX_WIDTH), 0);
 }
 // float i of the linear data
