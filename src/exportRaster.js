@@ -979,17 +979,18 @@ void main() {
   }
   uint n = 0u;
   float theta = acos(clamp(fL.z, -1.0, 1.0));
-  if (fEnergy > 0.0 && theta - fSunR < FLARE_D_THETA * float(FLARE_NUM_ZONES - 1)) {
-    int lo = clamp(int(floor((theta - fSunR) / FLARE_D_THETA)), 0, FLARE_NUM_ZONES - 2);
-    int hi = min(FLARE_NUM_ZONES - 2, int(floor((theta + fSunR) / FLARE_D_THETA)));
+  if (fEnergy > 0.0) {
     float sensorR = 0.5 * length(vec2(fW, fH)) / fK;
     float minScore = FLARE_VIS_LEVEL > 0.0 ? -log(1.0 - FLARE_VIS_LEVEL) / FLARE_INTENSITY * fK * fK * float(FLARE_RES_DIV * FLARE_RES_DIV) / max(fFade, 1.0e-6) : 0.0;
     int zt = FLARE_OFS_ZONES >> 2;
     for (int g = 0; g < FLARE_NUM_GHOSTS; g++) {
-      for (int m = lo; m <= hi; m++) {
-        vec4 z0 = flareTexel(zt + (g * FLARE_NUM_ZONES + m) * 2 + 1);   // valid, rMin, score, flux
+      for (int m = 0; m < FLARE_NUM_ZONES - 1; m++) {
+        vec4 z0 = flareTexel(zt + (g * FLARE_NUM_ZONES + m) * 2 + 1);   // valid, rMin, score, light angle
         vec4 z1 = flareTexel(zt + (g * FLARE_NUM_ZONES + m + 1) * 2 + 1);
-        if (z0.x < 0.5 || z1.x < 0.5) {
+        if (z0.w > theta + fSunR) {
+          break;
+        }
+        if (z1.w <= theta - fSunR || z0.x < 0.5 || z1.x < 0.5) {
           continue;
         }
         if (0.9 * min(z0.y, z1.y) - 1.0 > sensorR || max(z0.z, z1.z) < minScore) {
@@ -1076,6 +1077,11 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
       continue;
     }
 
+    // a ray that was bent past 90 degrees and runs the wrong way never gets to this surface
+    if ((d.z < 0.0) != ((mode & 1u) == 1u)) {
+      return res;
+    }
+
     // spherical surface: fixed-order intersection (t may be negative)
     float radius = elemGeo.y;
     vec3 center = vec3(0.0, 0.0, elemGeo.x + radius);
@@ -1144,6 +1150,9 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
     }
   }
 
+  if (d.z <= 0.0) {
+    return res;
+  }
   vec3 hit = o + (FLARE_Z_SENSOR - o.z) / d.z * d;
   res.ok = true;
   res.s = hit.xy;

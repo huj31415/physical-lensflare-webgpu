@@ -32,6 +32,7 @@ function lensViewTrace(M, seq, ch, p0, dx, dz, irisR) {
       continue;
     }
 
+    if ((dz < 0) !== ((mode & 1) === 1)) { ok = false; break; }   // a ray that was bent past 90 degrees and runs the wrong way never gets to this surface
     const R = LENS[k][0];
     const cz = Z_POS[k] + R;
     const ocz = oz - cz;

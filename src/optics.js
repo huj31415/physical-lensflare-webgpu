@@ -20,7 +20,8 @@ const CHANNEL_SETS = {
 const MAX_CHANNELS = 5;
 const SENSOR_WIDTH = 36;                       // mm
 // Off-axis angle slices ("zones") of the light direction. Every model carries its own zone layout
-// (M.NUM_ZONES, M.D_THETA, M.MAX_ZONE_ANGLE = D_THETA * (NUM_ZONES - 1)): with automatic zones the fit runs on
+// (M.BASE_ZONES regular ones, M.D_THETA apart, up to M.MAX_ZONE_ANGLE; every ghost adds some of its own, see REFINE_* below;
+// M.NUM_ZONES is the storage per ghost): with automatic zones the fit runs on
 // a fixed angular step until no ghost can reach the sensor any more, otherwise the user gives both numbers.
 const DEFAULT_NUM_ZONES = 17;
 const DEFAULT_MAX_ZONE_DEG = 50;
@@ -67,6 +68,18 @@ const SYN_MASK_MAX_RAISE = 100;
 const SYN_FIT_FRACTION = 0.6;    // the synthetic zone's fit is exact this far (of the longest-living ray) into the step...
 const SYN_MIN_FRACTION = 0.1;    // ...but at least this fraction of it
 const PART_GAP = 2;              // pupil box search: scan cells this far apart still belong to one part of the traced region
+// Zones of its own that every ghost gets on top of the regular ones (fitGhost in polyFit.js)
+const REFINE_END_STEP = 0.1 * Math.PI / 180;   // the ends of its range of angles are located this precisely
+const REFINE_MIN_STEP = 0.1 * Math.PI / 180;   // zones are not put closer together
+const REFINE_TOL = 0.04;         // error of the blend of two zones (share of the ghost's peak flux) that calls for one in between
+const REFINE_GAIN = 0.7;         // ...if that brings the error down to this fraction of it
+const REFINE_MAX_ZONES = 12;     // at most this many per ghost
+const JOIN_WIDTH_RATIO = 1.25;   // two neighbouring zones whose boxes differ this much in width, and...
+const JOIN_MAX_GAP = 0.5 * Math.PI / 180;   // ...are this close: another part of the pupil region has joined in
+const JOIN_MAX_ZONES = 10;       // zones around both parts per such place
+const REFINE_TEST_N = 24;        // samples per axis of that test
+const REFINE_BLUR_MM = 0.3;      // a shift of this much counts little even for a tiny ghost
+const SEARCH_BLOCK = 8;          // zones per job of the box search
 const PART_AREA_RATIO = 8;       // neighbouring zone boxes this different in area are different parts
 
 const FIT_N = 16;           // Chebyshev nodes per axis for the least-squares fit

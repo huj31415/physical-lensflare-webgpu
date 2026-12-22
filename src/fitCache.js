@@ -4,15 +4,15 @@
 //
 // An entry is valid for one fit code version: FIT_VERSION (bump it by hand for a change that the source hash below
 // cannot see) plus a hash of the source files that make the fit (optics.js constants, lens.js, coating.js,
-// polyFit.js). Editing any of those invalidates the cache by itself. The entry also stores the configuration it was
-// made for (lens prescription, scaling, wavelengths, coating, zone layout; see fitConfig in main.js) and the region
-// of interest it covers. Any problem (no IndexedDB, no source access, a damaged entry) is a cache miss, never an error.
+// polyFit.js, fitPool.js, fitWorker.js). Editing any of those invalidates the cache by itself. The entry also stores
+// the configuration it was made for (lens prescription, scaling, wavelengths, coating, zone layout; see fitConfig in
+// main.js) and the region of interest it covers. Any problem (no IndexedDB, no source access, a damaged entry) is a cache miss, never an error.
 // ===========================================================================
 const FIT_VERSION = 1;
-const FIT_SOURCES = ['src/optics.js', 'src/lens.js', 'src/coating.js', 'src/polyFit.js'];
+const FIT_SOURCES = ['src/optics.js', 'src/lens.js', 'src/coating.js', 'src/polyFit.js', 'src/fitPool.js', 'src/fitWorker.js'];
 const FIT_CACHE_DB = 'lensflare-fit', FIT_CACHE_STORE = 'fits', FIT_CACHE_KEY = 'default';
 // What the fit writes into a model (polyFit.js fitGhostPolynomials); the rest of the model is rebuilt from the lens
-const FIT_FIELDS = ['roi', 'zoneAuto', 'D_THETA', 'NUM_ZONES', 'MAX_ZONE_ANGLE', 'zones', 'coefs', 'maskBase', 'sunJBase', 'ranking', 'fitMs'];
+const FIT_FIELDS = ['roi', 'zoneAuto', 'D_THETA', 'NUM_ZONES', 'BASE_ZONES', 'MAX_ZONE_ANGLE', 'zones', 'zoneFlux', 'coefs', 'maskBase', 'sunJBase', 'ranking', 'fitMs'];
 
 // 53-bit string hash (cyrb53); works without a secure context, unlike crypto.subtle
 function hashText(text) {
@@ -93,7 +93,7 @@ async function fitCacheSave(config, model) {
 function applyCachedFit(model, fit) {
   const nGZ = model.NUM_GHOSTS * fit.NUM_ZONES;
   const fitFloats = nGZ * model.NCH * FIT_DEGREES * FIT_STRIDE;
-  const ok = fit.zones && fit.coefs && fit.zones.length === nGZ * 8 && fit.maskBase === fitFloats &&
+  const ok = fit.zones && fit.coefs && fit.zones.length === nGZ * 8 && fit.zoneFlux && fit.maskBase === fitFloats &&
     fit.coefs.length === fit.sunJBase + nGZ * model.SUN_J_FLOATS;
   if (!ok) return false;
   FIT_FIELDS.forEach(k => { model[k] = fit[k]; });

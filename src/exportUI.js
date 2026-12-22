@@ -44,7 +44,7 @@ function describeFit({ config, model, keep }) {
       `${model.NUM_SURFACES} surfaces`,
       `focal length ${model.FOCAL_LENGTH.toFixed(1)} mm`,
       coatingName(model),
-      `${model.NUM_ZONES} zones to ${(model.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}° (${config.zauto ? 'auto' : 'manual'})`,
+      `${model.BASE_ZONES} zones to ${(model.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}° (${config.zauto ? 'auto' : 'manual'})`,
       `${model.NCH} wavelengths`,
       `Abbe numbers ${config.abbe ? 'on' : 'off'}`,
     ].join(' · '),

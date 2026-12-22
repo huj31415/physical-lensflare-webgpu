@@ -333,6 +333,11 @@ ${ext ? '  let stepsShared = useShared && stepCount < STEP_SHARED;   // a longer
       continue;
     }
 
+    // A ray that was bent past 90 degrees and runs the wrong way never gets to this surface
+    if ((d.z < 0.0) != ((mode & 1u) == 1u)) {
+      return res;
+    }
+
     // Spherical surface: fixed-order intersection (t may be negative, as in the paper)
     let radius = elemGeo.y;
     let center = vec3f(0.0, 0.0, elemGeo.x + radius);
@@ -407,6 +412,9 @@ ${ext ? '  let stepsShared = useShared && stepCount < STEP_SHARED;   // a longer
     }
   }
 
+  if (d.z <= 0.0) {
+    return res;
+  }
   let tSensor = (P.e.z - o.z) / d.z;
   let sensorHit = o + tSensor * d;
 
@@ -429,26 +437,41 @@ struct ZoneInfo {
   sinPhi: f32,
 }
 
+// Every ghost has zones at light angles of its own (zones[2 z + 1].w, ascending; see fitGhost in polyFit.js). Two zones at the same
+// angle switch from one pupil box to another without a blend.
 fn lookupZones(ghostIdx: u32, L: vec3f) -> ZoneInfo {
   var zi: ZoneInfo;
   zi.ok = false;
 
   let theta = acos(clamp(L.z, -1.0, 1.0));
   let numZones = u32(P.e.y);
-  let dTheta = P.e.x;
-  if (theta >= dTheta * f32(numZones - 1u)) {
+  let first = ghostIdx * numZones;
+  var lo = first;
+  var hi = first + numZones - 1u;
+  var a0 = zones[lo * 2u + 1u].w;
+  var a1 = zones[hi * 2u + 1u].w;
+  if (theta < a0 || theta >= a1) {
     return zi;
+  }
+  while (hi - lo > 1u) {
+    let mid = (lo + hi) / 2u;
+    let a = zones[mid * 2u + 1u].w;
+    if (a <= theta) {
+      lo = mid;
+      a0 = a;
+    } else {
+      hi = mid;
+      a1 = a;
+    }
   }
 
   let phi = atan2(L.y, L.x);
   zi.cosPhi = cos(phi);
   zi.sinPhi = sin(phi);
 
-  let tz = theta / dTheta;
-  let zoneM = min(u32(floor(tz)), numZones - 2u);
-  zi.frac = tz - f32(zoneM);
-  zi.i0 = ghostIdx * numZones + zoneM;
-  zi.i1 = zi.i0 + 1u;
+  zi.frac = (theta - a0) / (a1 - a0);
+  zi.i0 = lo;
+  zi.i1 = hi;
 
   if (zones[zi.i0 * 2u + 1u].x < 0.5 || zones[zi.i1 * 2u + 1u].x < 0.5) {
     return zi;

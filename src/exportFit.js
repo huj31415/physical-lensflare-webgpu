@@ -52,7 +52,7 @@ function buildFlareExport(M, degree, precision, name) {
   // ---- sections (sizes in floats, all multiples of 4)
   const sections = [
     ['GHOSTS', nG * 4, 'per ghost: [brightness score, surface i, surface j, step count]'],
-    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid, rMin, score, flux]'],
+    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid, rMin, score, light angle (rad, ascending per ghost)]'],
     ['FITS', nGZ * NC * fitTexels * 4, `per ghost, zone and channel (${chNames}): ${T} texels [sensor x, sensor y, aperture x, aperture y] (one per Chebyshev term), then ${tauTexels} texels of log(tau) terms followed by the log(tau) upper clamp`],
     ['MASKS', nGZ * MASK_N * MASK_N, `per ghost and zone: ${MASK_N} x ${MASK_N} grid (row-major, j = v) of max(rho, |sensor| / ROI); <= 1 inside the ghost`],
     ['SUNJ', nGZ * M.SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
@@ -113,7 +113,7 @@ function buildFlareExport(M, degree, precision, name) {
   }
 
   const consts = {
-    NUM_GHOSTS: nG, NUM_ZONES: nZ, D_THETA: M.D_THETA, MAX_ZONE_ANGLE: M.MAX_ZONE_ANGLE, ZONES_AUTO: !!M.zoneAuto, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
+    NUM_GHOSTS: nG, NUM_ZONES: nZ, MAX_ZONE_ANGLE: M.MAX_ZONE_ANGLE, ZONES_AUTO: !!M.zoneAuto, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
     FIT_TEXELS: fitTexels, TAU_TEXELS: tauTexels, SUN_J_FLOATS: M.SUN_J_FLOATS, STEP_STRIDE: stepStride,
     NUM_CHANNELS: NC, GREEN_CHANNEL: M.GCH, COAT_LUT_VEC4: lutF / 4,
     NUM_SURFACES: M.NUM_SURFACES, IRIS_IDX: M.IRIS_IDX, IRIS_MAX_RADIUS: M.LENS[M.IRIS_IDX][3],
@@ -152,7 +152,6 @@ function flareLensDefines({ name, offsets, consts: c, texelBase }) {
 #define FLARE_NUM_CHANNELS ${c.NUM_CHANNELS}
 #define FLARE_GREEN_CHANNEL ${c.GREEN_CHANNEL}
 #define FLARE_NUM_ZONES ${c.NUM_ZONES}
-#define FLARE_D_THETA ${glslFloat(c.D_THETA)}
 #define FLARE_STEP_STRIDE ${c.STEP_STRIDE}
 #define FLARE_NUM_SURFACES ${c.NUM_SURFACES}
 #define FLARE_IRIS_IDX ${c.IRIS_IDX}
@@ -259,15 +258,21 @@ FlareZone flareLookup(int ghost, vec3 L) {
   FlareZone z;
   z.ok = false; z.i0 = 0; z.i1 = 0; z.frac = 0.0; z.box = vec4(0.0); z.cosPhi = 1.0; z.sinPhi = 0.0;
   float theta = acos(clamp(L.z, -1.0, 1.0));
-  if (theta >= FLARE_D_THETA * float(FLARE_NUM_ZONES - 1)) return z;
+  int zt = FLARE_OFS_ZONES >> 2;
+  // every ghost has zones at light angles of its own, in ascending order
+  int lo = ghost * FLARE_NUM_ZONES, hi = lo + FLARE_NUM_ZONES - 1;
+  float a0 = flareTexel(zt + lo * 2 + 1).w, a1 = flareTexel(zt + hi * 2 + 1).w;
+  if (theta < a0 || theta >= a1) return z;
+  while (hi - lo > 1) {
+    int mid = (lo + hi) / 2;
+    float a = flareTexel(zt + mid * 2 + 1).w;
+    if (a <= theta) { lo = mid; a0 = a; } else { hi = mid; a1 = a; }
+  }
   float rxy = length(L.xy);
   if (rxy > 1e-9) { z.cosPhi = L.x / rxy; z.sinPhi = L.y / rxy; }
-  float tz = theta / FLARE_D_THETA;
-  int m = min(int(floor(tz)), FLARE_NUM_ZONES - 2);
-  z.frac = tz - float(m);
-  z.i0 = ghost * FLARE_NUM_ZONES + m;
-  z.i1 = z.i0 + 1;
-  int zt = FLARE_OFS_ZONES >> 2;
+  z.frac = (theta - a0) / (a1 - a0);
+  z.i0 = lo;
+  z.i1 = hi;
   if (flareTexel(zt + z.i0 * 2 + 1).x < 0.5 || flareTexel(zt + z.i1 * 2 + 1).x < 0.5) return z;
   z.box = mix(flareTexel(zt + z.i0 * 2), flareTexel(zt + z.i1 * 2), z.frac);
   z.ok = true;

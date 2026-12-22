@@ -385,7 +385,7 @@ function setFitControlsDisabled(disabled) {
 // Show the zone layout of the fitted model
 function syncZoneInputs(model) {
   $('zmax').value = +(model.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(2);
-  $('zcount').value = model.NUM_ZONES;
+  $('zcount').value = model.BASE_ZONES;
 }
 
 // Progress popup of the lens fit: the zone search takes the first ZONE_SHARE of the bar, the per-ghost fits the rest
@@ -394,7 +394,8 @@ function showFitProgress(title) {
   $('fitTitle').textContent = title;
   setFitProgress(0, 'Preparing');
   $('fitPopup').classList.add('show');
-  return new Promise(r => requestAnimationFrame(() => setTimeout(r)));   // let it paint before the fit blocks the thread
+  // let it paint before the page gets busy (a hidden tab does not paint: do not wait for it there)
+  return document.hidden ? Promise.resolve() : new Promise(r => requestAnimationFrame(() => setTimeout(r)));
 }
 function setFitProgress(frac, stage) {
   const f = Math.max(0, Math.min(1, frac));
@@ -422,10 +423,9 @@ async function loadLens(index) {
     } else {
       await showFitProgress(`Fitting ${label}`);
       setFitProgress(0, 'Searching ghost zones');
-      await new Promise(r => setTimeout(r));
-      await fitGhostPolynomials(model, (done, total, what) => {
+      await fitGhostsInWorkers(model, (done, total, what) => {
         if (what === 'zone') setFitProgress(ZONE_SHARE * done / total, `Searching zone ${done}/${total}`);
-        else setFitProgress(ZONE_SHARE + (1 - ZONE_SHARE) * (done - 1) / total, `Fitting ghost ${done}/${total}`);
+        else setFitProgress(ZONE_SHARE + (1 - ZONE_SHARE) * done / total, `Fitted ghost ${done}/${total}`);
         $('info').textContent = `Fitting ${label}\n` + (what === 'zone' ? `searching zone ${done}/${total}` : `ghost ${done}/${total}`);
       }, { roi: fitRadiusMm(), zones: zoneOptions() });
       setFitProgress(1, 'Uploading');
@@ -690,7 +690,7 @@ function renderFrame() {
     const isoInfo = iso >= 0 && iso < M.NUM_GHOSTS
       ? `Isolated: surfaces [${M.ghosts[iso]}], brightness ${(100 * M.ghostScore[iso] / M.ghostScore[0]).toPrecision(2)}% of the brightest\n` : '';
     $('info').textContent =
-      `Sun angle off axis ${sunAngleDeg.toFixed(1)}° (ghosts fitted up to ${(M.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}°, ${M.NUM_ZONES} zones)\n` +
+      `Sun angle off axis ${sunAngleDeg.toFixed(1)}° (ghosts fitted up to ${(M.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}°, ${M.BASE_ZONES} zones + extra ones where a ghost changes fast)\n` +
       `Focal length ${M.FOCAL_LENGTH.toFixed(1)} mm (${(2 * Math.atan(SENSOR_WIDTH / 2 / M.FOCAL_LENGTH) * 180 / Math.PI).toFixed(0)}° across the image)\n` +
       `Coating: ${M.coatMode === 2 ? M.coatName + ' (transfer matrix)' : M.coatMode === 1 ? 'single layer' : 'flat factor'}\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
