@@ -455,8 +455,14 @@ function fitZone(M, g, zoneIdx, theta, box) {
   //    near the rim of its pupil region (sensor positions tens of mm away) but nearly flat where the image concentrates;
   //    an unweighted fit spends its degrees of freedom on the rim and leaves the core, which holds most of the energy,
   //    off by whole image features (a hollow, squared-off ghost).
-  let greenSamples = 0;
-  for (let c = 0; c < M.NCH; c++) {
+  //    Next to the angle where a ghost vanishes, some colours are gone (total internal reflection) while green still has rays.
+  //    So the ridge pulls the other channels towards the green fit, not towards zero: one without samples keeps the green
+  //    positions and blur, and its tauMax of 0 makes it dark. (A zero fit would put its image on the optical axis, and the
+  //    blend with the zone before would drag it there.)
+  let greenSamples = 0, greenJ = null;
+  const greenBase = ((zoneIdx * M.NCH + M.GCH) * FIT_DEGREES + FIT_DEGREES - 1) * FIT_STRIDE;
+  const channels = Array.from({ length: M.NCH }, (_, c) => c).sort((a, b) => (b === M.GCH) - (a === M.GCH));   // green first
+  for (const c of channels) {
     const rays = new Array(FIT_N * FIT_N);
     for (let a = 0; a < FIT_N; a++) {
       for (let b = 0; b < FIT_N; b++) {
@@ -496,10 +502,14 @@ function fitZone(M, g, zoneIdx, theta, box) {
       }
     }
     if (c === M.GCH) greenSamples = count;
-    const J = robustSunJacobian(M, seq, c, jCands, theta);
+    const J = robustSunJacobian(M, seq, c, jCands, theta) || greenJ;
+    if (c === M.GCH) greenJ = J;
     M.coefs.set(J || [0, 0, 0, 0], M.sunJBase + zoneIdx * M.SUN_J_FLOATS + c * 4);
 
     const ridge = 1e-6 * Math.max(count, 1);
+    if (c !== M.GCH) {
+      for (let i = 0; i < POLY_TERMS; i++) for (let o = 0; o < POLY_OUTPUTS; o++) Y[i][o] += ridge * M.coefs[greenBase + o * POLY_TERMS + i];
+    }
     solveDegrees(A, Y, ridge, (d, Yd, nd) => {
       const base = ((zoneIdx * M.NCH + c) * FIT_DEGREES + (d - 1)) * FIT_STRIDE;
       for (let o = 0; o < POLY_OUTPUTS; o++) {
