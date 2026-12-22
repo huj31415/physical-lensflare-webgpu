@@ -56,6 +56,7 @@ const REFINE_ITERS = 2;
 // neighbour (shifted by the previous step), which finds regions much smaller than the 1-mm cells of the blind scan.
 const SEED_N = 25;               // cells per axis of a seeded scan
 const SEED_CELL_FRAC = 0.35;     // ...but at most this fraction of the neighbour box (thin slivers)
+const SCAN_GROW_ITERS = 4;        // times a scan window is widened around a part that runs into its side
 // Where a ghost's region ends (or starts) between two zones, the zone beyond it has no valid rays at all. Instead of
 // letting the ghost vanish at the last real zone, that zone is synthesised from the last real ones: the fit extrapolated
 // linearly in angle and an outline mask in which every node closes at the angle where its ray really leaves the ghost
@@ -66,6 +67,7 @@ const SYN_MASK_MAX_RAISE = 100;
 const SYN_FIT_FRACTION = 0.6;    // the synthetic zone's fit is exact this far (of the longest-living ray) into the step...
 const SYN_MIN_FRACTION = 0.1;    // ...but at least this fraction of it
 const PART_GAP = 2;              // pupil box search: scan cells this far apart still belong to one part of the traced region
+const PART_AREA_RATIO = 8;       // neighbouring zone boxes this different in area are different parts
 
 const FIT_N = 16;           // Chebyshev nodes per axis for the least-squares fit
 const FIT_GRAD_FLOOR = 0.1; // fit weight 1 / (floor^2 + gradient^2): floor as a fraction of the median sensor gradient

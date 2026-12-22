@@ -191,14 +191,15 @@ function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0, near = n
   const R = M.PUPIL_RADIUS;
   let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity, n = 0;
 
-  const scan = (xa, xb, ya, yb, step) => {
-    const nx = Math.max(1, Math.min(96, Math.ceil((xb - xa) / step - 1e-9)));
-    const ny = Math.max(1, Math.min(96, Math.ceil((yb - ya) / step - 1e-9)));
-    const sx = (xb - xa) / nx, sy = (yb - ya) / ny;
+  // cells of sx x sy (sized per axis: a ghost's region can be a crescent far narrower than it is tall)
+  const scan = (xa, xb, ya, yb, sx, sy) => {
+    const nx = Math.max(1, Math.min(96, Math.ceil((xb - xa) / sx - 1e-9)));
+    const ny = Math.max(1, Math.min(96, Math.ceil((yb - ya) / sy - 1e-9)));
+    const cx = (xb - xa) / nx, cy = (yb - ya) / ny;
     const hits = new Array(nx * ny).fill(null);
     for (let a = 0; a < nx; a++) {
       for (let b = 0; b < ny; b++) {
-        const u = xa + (a + 0.5) * sx, v = ya + (b + 0.5) * sy;
+        const u = xa + (a + 0.5) * cx, v = ya + (b + 0.5) * cy;
         const r = traceCPU(M, seq, M.GCH, u, v, dx, 0, dz);
         if (r) hits[a * ny + b] = { u, v, valid: isValid(r), seen: Math.hypot(r[0], r[1]) <= VIS_RADIUS_MM };
       }
@@ -209,20 +210,39 @@ function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0, near = n
       v0 = Math.min(v0, v); v1 = Math.max(v1, v);
     }
   };
+  // scan a window and, while the part runs into one of its sides, widen that side (or the box would be cut off)
+  const scanWhole = (xa, xb, ya, yb, sx, sy) => {
+    scan(xa, xb, ya, yb, sx, sy);
+    for (let it = 0; it < SCAN_GROW_ITERS && n; it++) {
+      const left = u0 - xa < sx && xa > pu0, right = xb - u1 < sx && xb < pu1;
+      const low = v0 - ya < sy && ya > pv0, high = yb - v1 < sy && yb < pv1;
+      if (!(left || right || low || high)) break;
+      const gu = u1 - u0 + 2 * sx, gv = v1 - v0 + 2 * sy;
+      if (left) xa = Math.max(pu0, xa - gu);
+      if (right) xb = Math.min(pu1, xb + gu);
+      if (low) ya = Math.max(pv0, ya - gv);
+      if (high) yb = Math.min(pv1, yb + gv);
+      scan(xa, xb, ya, yb, sx, sy);
+    }
+  };
 
-  let step;
+  let sx, sy;
   if (win) {
     const xa = Math.max(pu0, win[0]), xb = Math.min(pu1, win[1]), ya = Math.max(pv0, win[2]), yb = Math.min(pv1, win[3]);
     if (xb <= xa || yb <= ya) return null;
-    step = Math.max(xb - xa, yb - ya) / SEED_N;
-    if (maxCell > 0) step = Math.min(step, maxCell);
-    scan(xa, xb, ya, yb, step);
+    sx = (xb - xa) / SEED_N; sy = (yb - ya) / SEED_N;
+    if (maxCell > 0) { sx = Math.min(sx, maxCell); sy = Math.min(sy, maxCell); }
+    scanWhole(xa, xb, ya, yb, sx, sy);
+    if (n < 3) {   // a sliver can slip between the cells: once more with finer ones across it
+      sx /= 3;
+      scanWhole(xa, xb, ya, yb, sx, sy);
+    }
   } else {
-    step = 2 * R / SCAN_N;
-    scan(pu0, pu1, pv0, pv1, step);
+    sx = sy = 2 * R / SCAN_N;
+    scan(pu0, pu1, pv0, pv1, sx, sy);
     if (n < 3) {
-      step = 2 * R / SCAN_FINE_N;
-      scan(pu0, pu1, pv0, pv1, step);
+      sx = sy = 2 * R / SCAN_FINE_N;
+      scan(pu0, pu1, pv0, pv1, sx, sy);
     }
   }
   if (n < 3) return null;
@@ -230,15 +250,15 @@ function scanPupilBox(M, seq, dx, dz, isValid, win = null, maxCell = 0, near = n
   // the refining scans stay on the part found above
   if (!near) near = [u0, u1, v0, v1];
   for (let it = 0; it < REFINE_ITERS; it++) {
-    const xa = Math.max(pu0, u0 - 1.5 * step), xb = Math.min(pu1, u1 + 1.5 * step);
-    const ya = Math.max(pv0, v0 - 1.5 * step), yb = Math.min(pv1, v1 + 1.5 * step);
-    step = Math.max(xb - xa, yb - ya) / REFINE_N;
-    scan(xa, xb, ya, yb, step);
+    const xa = Math.max(pu0, u0 - 1.5 * sx), xb = Math.min(pu1, u1 + 1.5 * sx);
+    const ya = Math.max(pv0, v0 - 1.5 * sy), yb = Math.min(pv1, v1 + 1.5 * sy);
+    sx = (xb - xa) / REFINE_N; sy = (yb - ya) / REFINE_N;
+    scanWhole(xa, xb, ya, yb, sx, sy);
   }
 
   // Pad (the red and blue boxes differ slightly from the green one) and clamp to the launch region
-  const pad = 1.5 * step;
-  return [Math.max(pu0, u0 - pad), Math.min(pu1, u1 + pad), Math.max(pv0, v0 - pad), Math.min(pv1, v1 + pad)];
+  const padU = 1.5 * sx, padV = 1.5 * sy;
+  return [Math.max(pu0, u0 - padU), Math.min(pu1, u1 + padU), Math.max(pv0, v0 - padV), Math.min(pv1, v1 + padV)];
 }
 
 // Search window for the box of a zone from the box `prev` of a neighbouring zone `gap` zones away (and, when known, the
@@ -336,14 +356,14 @@ function robustSunJacobian(M, seq, c, cands, theta) {
 }
 
 // Least-squares weights of the FIT_N x FIT_N Chebyshev nodes of a pupil box (index a * FIT_N + b), normalised to a mean
-// of 1: 1 / (floor^2 + |Jacobian of the green sensor position|^2) by central differences of the exact trace (one-sided
+// of 1: 1 / (floor^2 + |Jacobian of the sensor position of channel ch|^2) by central differences of the exact trace (one-sided
 // next to a failed ray, a rim weight where both fail). The floor is a fraction of the median gradient so a nearly
 // stationary (focused) region cannot take the whole fit.
-function fitWeights(M, seq, box, dx, dz) {
+function fitWeights(M, seq, ch, box, dx, dz) {
   const [u0, u1, v0, v1] = box;
   const hu = 1e-3 * (u1 - u0), hv = 1e-3 * (v1 - v0);
   const g2 = new Float64Array(FIT_N * FIT_N).fill(-1);
-  const f = (x, y) => traceCPU(M, seq, M.GCH, x, y, dx, 0, dz);
+  const f = (x, y) => traceCPU(M, seq, ch, x, y, dx, 0, dz);
   for (let a = 0; a < FIT_N; a++) {
     for (let b = 0; b < FIT_N; b++) {
       const px = (u0 + u1) * 0.5 + (u1 - u0) * 0.5 * CHEB_NODES[a];
@@ -405,14 +425,14 @@ function fitZone(M, g, m, tr) {
 
   // 3. Least-squares fits. Failed rays are skipped; escaped-but-near rays
   //    (rho in (1, FIT_RHO_MAX]) are kept so the fit stays accurate at the edge.
-  //    Every node is weighted by 1 / (FIT_GRAD_FLOOR^2 + |ds/dp|^2) (green channel's sensor Jacobian with respect to the
+  //    Every node is weighted by 1 / (FIT_GRAD_FLOOR^2 + |ds/dp|^2) (each channel's own sensor Jacobian with respect to the
   //    pupil point), i.e. the error counts as the pupil-space displacement that would explain it. A ghost map is steep
   //    near the rim of its pupil region (sensor positions tens of mm away) but nearly flat where the image concentrates;
   //    an unweighted fit spends its degrees of freedom on the rim and leaves the core, which holds most of the energy,
   //    off by whole image features (a hollow, squared-off ghost).
-  const wts = fitWeights(M, seq, tr.box, dx, dz);
   let greenSamples = 0;
   for (let c = 0; c < M.NCH; c++) {
+    const wts = fitWeights(M, seq, c, tr.box, dx, dz);
     const jCands = [];   // valid samples inside the iris, where the blur Jacobian is sampled
     const A = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_TERMS));
     const Y = Array.from({ length: POLY_TERMS }, () => new Float64Array(POLY_OUTPUTS));
@@ -463,6 +483,15 @@ function fitZone(M, g, m, tr) {
   return true;
 }
 
+// The box a of a zone holds another part of the traced region than the box b of the next zone: they differ a lot in size
+// and a does not already cover b
+function otherPart(a, b) {
+  const area = box => (box[1] - box[0]) * (box[3] - box[2]);
+  const u = (b[0] + b[1]) / 2, v = (b[2] + b[3]) / 2;
+  if (u >= a[0] && u <= a[1] && v >= a[2] && v <= a[3]) return false;
+  return area(a) > PART_AREA_RATIO * area(b) || area(b) > PART_AREA_RATIO * area(a);
+}
+
 // Pupil boxes of every ghost and zone. Returns tracks[g][m] = { box } (a zone with valid rays), { syn, src, dir } (a zone
 // to be synthesised from zone src, see makeSyntheticZone) or null, and the number of zones. Zones are searched in
 // ascending order (blind for a ghost not seen yet, otherwise around the neighbour's box), then descending to fill holes.
@@ -490,10 +519,17 @@ async function findZoneBoxes(M, nZcap, auto, dTheta, onProgress) {
     const prev = tracks[g][n];
     if (!prev || prev.syn) return null;
     const p2t = n2 >= 0 && n2 < nZcap ? tracks[g][n2] : null;
-    const p2 = p2t && !p2t.syn ? p2t.box : null;
+    // The launch region slides along u with the sag times tan(theta), by tens of mm per zone near grazing incidence, so the
+    // boxes of the neighbours are first moved to the region of this zone
+    const slide = (box, k) => {
+      const du = M.PUPIL_SAG * (Math.tan(k * dTheta) - Math.tan(m * dTheta));
+      return [box[0] + du, box[1] + du, box[2], box[3]];
+    };
+    const near = slide(prev.box, n);
+    const p2 = p2t && !p2t.syn ? slide(p2t.box, n2) : null;
     const cell = SEED_CELL_FRAC * Math.min(prev.box[1] - prev.box[0], prev.box[3] - prev.box[2]);
     for (const wide of [false, true]) {
-      const box = scanAt(g, m, seedWindow(prev.box, p2, gap, R, wide), cell, prev.box);
+      const box = scanAt(g, m, seedWindow(near, p2, gap, R, wide), cell, near);
       if (box) return box;
     }
     return null;
@@ -525,9 +561,11 @@ async function findZoneBoxes(M, nZcap, auto, dTheta, onProgress) {
   }
   for (let m = nZ - 2; m >= 0; m--) {
     for (let g = 0; g < NG; g++) {
-      if (tracks[g][m]) continue;
+      const cur = tracks[g][m], next = tracks[g][m + 1];
+      if (cur && !(next && otherPart(cur.box, next.box))) continue;
       const box = seeded(g, m, -1, 1) || (m < nZ - 2 ? seeded(g, m, -1, 2) : null);
-      if (box) tracks[g][m] = { box };
+      // a zone that latched on to another part than the next one is searched again from that one
+      if (box && !(cur && otherPart(box, next.box))) tracks[g][m] = { box };
       await yieldIfDue();
     }
   }
