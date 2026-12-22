@@ -8,14 +8,19 @@ import matplotlib.pyplot as plt
 thicknesses_mm = [
     # put thicknesses here
 ]
+PATH = "tools/input.png"
+ROT = 0  # degrees
 
 total_vertex_length_mm = sum(thicknesses_mm)  # 158.876 mm
-print(f"Total axial length (front of G1 to rear of G4): {total_vertex_length_mm:.3f} mm")
+print(f"Total axial length: {total_vertex_length_mm:.3f} mm")
 
 # ---------------------------------------------------------
 # 2. Load image & locate optical axis
 # ---------------------------------------------------------
-img = cv2.imread("tools/canon-28-80.png", cv2.IMREAD_GRAYSCALE)
+img_raw = cv2.imread(PATH, cv2.IMREAD_GRAYSCALE)
+h, w = img_raw.shape[:2]
+mat = cv2.getRotationMatrix2D((w // 2, h // 2), ROT, 1.0)
+img = cv2.warpAffine(img_raw, mat, (w, h))
 if img is None:
     raise FileNotFoundError("Place image in the working directory.")
 
@@ -31,14 +36,14 @@ print(f"Detected optical axis at y = {y_axis} px")
 # 3. Interactive calibration & diameter measurement
 # ---------------------------------------------------------
 # Click order:
-#   1) Front vertex of G1 (where G1 left curve hits the optical axis)
-#   2) Rear vertex of G4 (where G4 right curve hits the optical axis)
+#   1) Front vertex (where the first surface hits the optical axis)
+#   2) Rear vertex (where the last surface hits the optical axis)
 #   Then pairs of clicks (top edge, bottom edge) for each element/group.
 fig, ax = plt.subplots(figsize=(12, 5))
 ax.imshow(img, cmap="gray")
 ax.axhline(y_axis, color="cyan", linestyle="--", linewidth=0.8, label="Optical axis")
 ax.set_title(
-    "Click: (1) G1 front vertex, (2) G4 rear vertex, then top/bottom pairs per element.\n"
+    "Click: (1) Front vertex, (2) Rear vertex, then top/bottom pairs per element.\n"
     "Press Enter when done."
 )
 ax.legend()
