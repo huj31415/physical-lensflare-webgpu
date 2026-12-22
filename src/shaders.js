@@ -646,7 +646,7 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
 // workgroup memory and adds to its own pixel once (no per-fragment atomics, no per-triangle pixel loops).
 //
 // Triangle records are precomputed in pixel space: a bounding box for an early reject, the
-// barycentric edge planes and the planes of rho, tau and the aperture position, so a pixel
+// barycentric edge planes and the planes of rho, tau and the distance to the iris edge, so a pixel
 // test is a handful of FMAs.
 //
 // Finite sun (single-pass modes, P.g.z > 0.5): the image is the ghost image convolved with
@@ -667,12 +667,14 @@ const TILE = ${GATHER_TILE}u;
 const GATHER_BATCH = 64u;
 const GATHER_CHUNK = ${GATHER_CHUNK}u;
 const GATHER_ARGS = ${GATHER_ARGS}u;
-const TRI_VEC4 = 12u;
+const TRI_VEC4 = 10u;
 const SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (a smaller value blurs more
                            // triangles as a whole: with the shared edges of the rest left sharp, 1.0 showed streaks where the blur is
                            // about as large as the cells)
 const MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
-const SUN_LOD_K = 1.0;     // splat a cell / pyramid node when its radius is at most this x its blur radius
+// Splat a cell / pyramid node when its radius is at most this x its blur radius. Larger is a little faster, but moves
+// light by up to that radius: at 1 the bright rim of a ghost breaks up into coloured beads that turn with the sun
+const SUN_LOD_K = 0.25;
 const SPLAT_RIM = ${SPLAT_RIM};     // splat soft-rim width, in point spacings (along the blur's minor axis)
 
 @group(0) @binding(9)  var<storage, read_write> tileCount: array<atomic<u32>>; // [0,T): triangles per tile, [T,2T): fill cursors
@@ -687,11 +689,12 @@ fn numTiles() -> vec2u {
 // Triangle record (TRI_VEC4 vec4f, pixel space; a plane is (d/dx, d/dy, value at 0)):
 //   area triangles (mode 0)
 //     r0: bounding box (incl. sun reach)   r1: w0 plane, w1.dx      r2: w1.dy, w1.c, channel, mode
-//     r3: rho plane, density scale         r4: tau plane, -         r5: ap.x plane, ap.y.dx
-//     r6: ap.y.dy, ap.y.c, -, -            (sun only)
+//     r3: rho plane, density scale         r4: tau plane, unclipped (without sun blur)
+//     r5: plane of the distance to the iris edge, clip free (for every sun offset)
+//     (sun only)
+//     r6: m0, m1, m2, blur minor semi-axis (boundary triangles; else 0)
 //     r7: Wj0, Wj1 (edge i covers sun offsets with Wj_i . u <= w_i; Wj2 = -Wj0 - Wj1)
-//     r8: d(rho)/du, d(ap.x)/du (at a fixed pixel)    r9: d(ap.y)/du, m0, m1
-//     r10: tau at the corners              r11: -, -, m2, blur minor semi-axis (boundary triangles; else 0)
+//     r8: d(rho)/du, d(iris distance)/du (at a fixed pixel)    r9: tau at the corners, -
 //     (m_i = |Wj_i| for blurred edges; 0 for sharp shared edges)
 //   point splats (mode 1): sub-pixel triangles, or cells much smaller than the sun blur
 //     r0: bounding box   r1: centroid, energy, ellipse area (0 = tent filter)
@@ -701,7 +704,7 @@ fn numTiles() -> vec2u {
 //   invalid: r2.w = -1
 struct Tri {
   ok: bool,
-  r: array<vec4f, 12>,
+  r: array<vec4f, 10>,
   tileMin: vec2i,
   tileMax: vec2i,
 }
@@ -1267,17 +1270,21 @@ fn buildTri(triId: u32) -> Tri {
     let e1 = vec3f(g1, (q2.x * q0.y - q2.y * q0.x) / det);
     let rhoP = attrPlane(rhoV, e0, e1);
     let tauP = attrPlane(tauV, e0, e1);
-    let apxP = attrPlane(vec3f(a0.z, a1.z, a2.z), e0, e1);
-    let apyP = attrPlane(vec3f(a0.w, a1.w, a2.w), e0, e1);
+    // Distance to the iris edge (positive inside), interpolated between the corners like rho. (Not taken from the
+    // interpolated aperture position at a pixel: next to a fold of the ghost that position runs far out of the stop
+    // within the blur radius, and the nearest edge there is another one)
+    let s0 = irisSdf(a0.zw);
+    let s1 = irisSdf(a1.zw);
+    let s2 = irisSdf(a2.zw);
+    let irisV = vec3f(s0.x, s1.x, s2.x);
+    let irisP = attrPlane(irisV, e0, e1);
+    // no clipping anywhere in the triangle (the corners decide); the pixels then skip the rho and iris tests
+    let unclipped = max(rhoV.x, max(rhoV.y, rhoV.z)) <= 1.0 && min(irisV.x, min(irisV.y, irisV.z)) >= 0.0;
     t.r[1] = vec4f(e0, e1.x);
     t.r[2] = vec4f(e1.y, e1.z, f32(channel), 0.0);
     t.r[3] = vec4f(rhoP, b0.w * P.e.w / triArea);
-    t.r[4] = vec4f(tauP, 0.0);
-    t.r[5] = vec4f(apxP, apyP.x);
-    // r6.z = 1: no clipping anywhere in the triangle (rho is linear and the iris convex, so
-    // the corners decide); the pixels then skip the rho and iris tests
-    let unclipped = max(rhoV.x, max(rhoV.y, rhoV.z)) <= 1.0 && irisOK(a0.zw) && irisOK(a1.zw) && irisOK(a2.zw);
-    t.r[6] = vec4f(apyP.yz, select(0.0, 1.0, unclipped && !sun), 0.0);
+    t.r[4] = vec4f(tauP, select(0.0, 1.0, unclipped));
+    t.r[5] = vec4f(irisP, 0.0);
     lo = bbMin;
     hi = bbMax;
     if (sun) {
@@ -1286,9 +1293,13 @@ fn buildTri(triId: u32) -> Tri {
       let Wj1 = vec2f(dot(g1, c1), dot(g1, c2));
       t.r[7] = vec4f(Wj0, Wj1);
       let rhoU = dRho - vec2f(dot(rhoP.xy, c1), dot(rhoP.xy, c2));
-      let apUx = vec2f(dAp1.x, dAp2.x) - vec2f(dot(apxP.xy, c1), dot(apxP.xy, c2));
-      let apUy = vec2f(dAp1.y, dAp2.y) - vec2f(dot(apyP.xy, c1), dot(apyP.xy, c2));
-      t.r[8] = vec4f(rhoU, apUx);
+      let irisN = (s0.yz + s1.yz + s2.yz) / 3.0;
+      let irisU = vec2f(dot(irisN, dAp1), dot(irisN, dAp2)) - vec2f(dot(irisP.xy, c1), dot(irisP.xy, c2));
+      t.r[8] = vec4f(rhoU, irisU);
+      // No clipping for any sun offset anywhere in the triangle (rho and the iris distance are linear in u at each
+      // corner); the pixels then skip the clip constraints
+      let clipFree = max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0
+          && min(irisV.x, min(irisV.y, irisV.z)) >= length(irisU);
 
       // Which edges are blurred. A boundary triangle (an outer edge, or thinner than its blur)
       // blurs all three: a plain translation, area exact. Any other triangle blurs the edges
@@ -1312,13 +1323,7 @@ fn buildTri(triId: u32) -> Tri {
         // (no per-pixel clipping, so it can use the lattice) carrying the triangle's energy.
         let cen = (q0 + q1 + q2) / 3.0;
         let rad = sqrt(max(dot(q0 - cen, q0 - cen), max(dot(q1 - cen, q1 - cen), dot(q2 - cen, q2 - cen))));
-        var clear = rad <= SUN_LOD_K * minAxis(vec4f(c1, c2)) && max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0;
-        let aps = array<vec2f, 3>(a0.zw, a1.zw, a2.zw);
-        for (var k = 0u; k < 3u && clear; k++) {
-          let g = irisSdf(aps[k]);
-          clear = g.x >= length(g.y * apUx + g.z * apUy);
-        }
-        if (clear) {
+        if (clipFree && rad <= SUN_LOD_K * minAxis(vec4f(c1, c2))) {
           var sp: Tri;
           sp.ok = false;
           sp.r[2].z = f32(channel);
@@ -1361,21 +1366,13 @@ fn buildTri(triId: u32) -> Tri {
         lo = min(v0, min(v1, v2));
         hi = max(v0, max(v1, v2));
       }
-      t.r[9] = vec4f(apUy, m.xy);
-      t.r[10] = vec4f(tauV, 0.0);
       // boundary triangles have no sharp edge: smooth at the scale of the blur's minor axis
-      t.r[11] = vec4f(0.0, 0.0, m.z, select(0.0, minAxis(vec4f(c1, c2)), boundary));
-      // r6.w = 1: no clipping for any sun offset anywhere in the triangle (rho and the iris
-      // distance are linear in u at each corner); the pixels then skip the clip constraints
-      var clipFree = max(rhoV.x, max(rhoV.y, rhoV.z)) + length(rhoU) <= 1.0;
-      let apc = array<vec2f, 3>(a0.zw, a1.zw, a2.zw);
-      for (var k = 0u; k < 3u && clipFree; k++) {
-        let g = irisSdf(apc[k]);
-        clipFree = g.x >= length(g.y * apUx + g.z * apUy);
-      }
-      t.r[6].w = select(0.0, 1.0, clipFree);
-      // every corner (hence the whole triangle) is outside the lens for every sun offset
-      if (min(rhoV.x, min(rhoV.y, rhoV.z)) - length(rhoU) > 1.0) {
+      t.r[6] = vec4f(m, select(0.0, minAxis(vec4f(c1, c2)), boundary));
+      t.r[9] = vec4f(tauV, 0.0);
+      t.r[5].w = select(0.0, 1.0, clipFree);
+      // every corner (hence the whole triangle) is outside the lens, or beyond the iris edge, for every sun offset
+      if (min(rhoV.x, min(rhoV.y, rhoV.z)) - length(rhoU) > 1.0
+          || max(irisV.x, max(irisV.y, irisV.z)) + length(irisU) < 0.0) {
         return t;
       }
     }
@@ -1471,7 +1468,7 @@ fn overlapSetup(p: u32) -> OverlapTest {
   t.e2 = vec3f(-t.e0.x - t.e1.x, -t.e0.y - t.e1.y, 1.0 - t.e0.z - t.e1.z);
   t.ms = vec3f(0.0);   // 0 without sun blur
   if (!t.point && P.g.z > 0.5) {
-    t.ms = vec3f(prims[o + 9u].zw, prims[o + 11u].z);
+    t.ms = prims[o + 6u].xyz;
   }
   return t;
 }
@@ -1675,8 +1672,8 @@ fn addChord(r: ptr<function, DiskCut>, n: vec2f, d: f32, ox: vec4f, oy: vec4f, o
   }
 }
 
-// w, m: edge functions at the pixel and their reach |Wj|; r7: Wj0, Wj1; rho, ap and their u-derivatives
-fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, apUy: vec2f, clipFree: bool) -> f32 {
+// w, m: edge functions at the pixel and their reach |Wj|; r7: Wj0, Wj1; rho, iris distance; r8: their u-derivatives
+fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, iris: f32, r8: vec4f, clipFree: bool) -> f32 {
   // m > 0 where w < m: shared edges were rejected by w >= 0 already
   let cut = w < m;
   let im = select(vec3f(0.0), 1.0 / max(m, vec3f(1.0e-20)), cut);
@@ -1696,16 +1693,14 @@ fn sunCoverage(w: vec3f, m: vec3f, r7: vec4f, rho: f32, ap: vec2f, r8: vec4f, ap
       n3 = r8.xy / rl;
       dc.x = (1.0 - rho) / rl;
     }
-    // g(ap + apU u) ~ g + grad . (apU u) >= 0  <=>  -(apU^T grad) . u <= g
-    let g = irisSdf(ap);
-    let irisN = -(g.y * r8.zw + g.z * apUy);
-    let il = length(irisN);
-    if (g.x <= -il) {
+    // iris + irisU . u >= 0
+    let il = length(r8.zw);
+    if (iris <= -il) {
       return 0.0;
     }
-    if (g.x < il) {
-      n4 = irisN / il;
-      dc.y = g.x / il;
+    if (iris < il) {
+      n4 = -r8.zw / il;
+      dc.y = iris / il;
     }
   }
   let dMin = min(min(de.x, min(de.y, de.z)), min(dc.x, dc.y));
@@ -1806,44 +1801,38 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
     }
     let r4 = sTri[o + 4u];
     let density = max(dot(r4.xyz, ph), 0.0) * r3.w;
-    let r6 = sTri[o + 6u];
-    if (r6.z > 0.5) {
+    if (r4.w > 0.5) {
       return density;
     }
-    let r5 = sTri[o + 5u];
-    let rho = dot(r3.xyz, ph);
-    let ap = vec2f(dot(r5.xyz, ph), dot(vec3f(r5.w, r6.xy), ph));
-    if (rho > 1.0 || !irisOK(ap)) {
+    if (dot(r3.xyz, ph) > 1.0 || dot(sTri[o + 5u].xyz, ph) < 0.0) {
       return 0.0;
     }
     return density;
   }
   // shared edges are sharp, outer ones are pushed out by m (their reach over the sun disk)
-  let r9 = sTri[o + 9u];
   let w = vec3f(w0, w1, w2);
-  let m = vec3f(r9.zw, sTri[o + 11u].z);
+  let m = sTri[o + 6u].xyz;
   if (any(w + m < vec3f(0.0))) {
     return 0.0;
   }
-  let r6 = sTri[o + 6u];
-  let clipFree = r6.w > 0.5;
+  let r5 = sTri[o + 5u];
+  let clipFree = r5.w > 0.5;
   if (clipFree && all(m == vec3f(0.0))) {
     // sharp, unclipped: the plain density
     return max(dot(sTri[o + 4u].xyz, ph), 0.0) * r3.w;
   }
   var rho = 0.0;
-  var ap = vec2f(0.0);
+  var iris = 0.0;
   if (!clipFree) {
-    let r5 = sTri[o + 5u];
     rho = dot(r3.xyz, ph);
-    ap = vec2f(dot(r5.xyz, ph), dot(vec3f(r5.w, r6.xy), ph));
+    iris = dot(r5.xyz, ph);
   }
   // density at the pixel clamped into the triangle (no extrapolation beyond blurred edges)
   let wc = max(w, vec3f(0.0));
-  let tauIn = dot(wc, sTri[o + 10u].xyz) / max(wc.x + wc.y + wc.z, 1.0e-6);
+  let tauIn = dot(wc, sTri[o + 9u].xyz) / max(wc.x + wc.y + wc.z, 1.0e-6);
   let r7 = sTri[o + 7u];
   let r8 = sTri[o + 8u];
-  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, r7, rho, ap, r8, r9.xy, clipFree);
+  return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, r7, rho, iris, r8, clipFree);
 }
 
 // ---- Whole-tile fast path ------------------------------------------------------------
@@ -1892,15 +1881,14 @@ fn tilePlane(o: u32, lo: vec2f, hi: vec2f) -> vec4f {
   let r3 = sTri[o + 3u];
   let r4 = sTri[o + 4u];
   let r5 = sTri[o + 5u];
-  let r6 = sTri[o + 6u];
   var m = vec3f(0.0);
-  var r8 = vec4f(0.0);
-  var apUy = vec2f(0.0);
+  var rhoU = 0.0;    // reach of the blur in rho and in the distance to the iris edge
+  var irisU = 0.0;
   if (sun) {
-    let r9 = sTri[o + 9u];
-    m = vec3f(r9.zw, sTri[o + 11u].z);
-    r8 = sTri[o + 8u];
-    apUy = r9.xy;
+    m = sTri[o + 6u].xyz;
+    let r8 = sTri[o + 8u];
+    rhoU = length(r8.xy);
+    irisU = length(r8.zw);
   }
   for (var k = 0u; k < 4u; k++) {
     let ph = vec3f(corners[k], 1.0);
@@ -1910,18 +1898,7 @@ fn tilePlane(o: u32, lo: vec2f, hi: vec2f) -> vec4f {
     if (any(w < m)) {
       return none;
     }
-    let rho = dot(r3.xyz, ph);
-    let ap = vec2f(dot(r5.xyz, ph), dot(vec3f(r5.w, r6.xy), ph));
-    if (dot(r4.xyz, ph) < 0.0) {
-      return none;
-    }
-    if (sun) {
-      let g = irisSdf(ap);
-      let irisN = -(g.y * r8.zw + g.z * apUy);
-      if (1.0 - rho < length(r8.xy) || g.x < length(irisN)) {
-        return none;
-      }
-    } else if (rho > 1.0 || !irisOK(ap)) {
+    if (dot(r4.xyz, ph) < 0.0 || 1.0 - dot(r3.xyz, ph) < rhoU || dot(r5.xyz, ph) < irisU) {
       return none;
     }
   }
@@ -1930,7 +1907,7 @@ fn tilePlane(o: u32, lo: vec2f, hi: vec2f) -> vec4f {
 }
 
 // ---- Entry: per-pixel gather, one workgroup per tile and chunk of its list ---------------------------------
-var<workgroup> sTri: array<vec4f, 768>;   // GATHER_BATCH * TRI_VEC4
+var<workgroup> sTri: array<vec4f, 640>;   // GATHER_BATCH * TRI_VEC4
 var<workgroup> sRange: vec3u;   // list positions [x, y) of the chunk, tile
 var<workgroup> sPlane: array<atomic<u32>, 9>;   // f32 bits; per channel: value at the tile centre, d/dx, d/dy
 // Smooth splats (soft rim >= LATTICE_MIN_RIM pixels) and blurred boundary triangles (blur
@@ -2082,8 +2059,8 @@ fn gather(@builtin(workgroup_id) group: vec3u,
   let band = li / BAND_THREADS;
   let lane = li % BAND_THREADS;
   let EMPTY = vec4f(1.0e9, 1.0e9, -1.0e9, -1.0e9);
-  // without sun blur only the first 7 vec4f of a record are used
-  let recLen = select(7u, TRI_VEC4, P.g.z > 0.5);
+  // without sun blur only the first 6 vec4f of a record are used
+  let recLen = select(6u, TRI_VEC4, P.g.z > 0.5);
   // The batch's records are fetched one batch ahead into registers (3 vec4 per thread cover
   // GATHER_BATCH * TRI_VEC4 records), so their latency hides behind the previous batch's shading.
   var pre0 = fetchRec(range.x, range.y, recLen, li, 0u);
@@ -2113,9 +2090,9 @@ fn gather(@builtin(workgroup_id) group: vec3u,
         perPixel = false;
       } else if (P.g.z > 0.5) {
         let smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
-        let smoothTri = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 11u].w >= LATTICE_MIN_BLUR;
+        let smoothTri = r2.w < 0.5 && r2.w > -0.5 && sTri[li * TRI_VEC4 + 6u].w >= LATTICE_MIN_BLUR;
         if (smoothSplat || smoothTri) {
-          if (select(sTri[li * TRI_VEC4 + 11u].w >= COARSE_MIN_BLUR, r2.x >= COARSE_MIN_RIM, smoothSplat)) {
+          if (select(sTri[li * TRI_VEC4 + 6u].w >= COARSE_MIN_BLUR, r2.x >= COARSE_MIN_RIM, smoothSplat)) {
             sCoarseIdx[63u - atomicAdd(&sCoarse3N, 1u)] = li;
           } else {
             sCoarseIdx[atomicAdd(&sCoarseN, 1u)] = li;
@@ -2137,7 +2114,7 @@ fn gather(@builtin(workgroup_id) group: vec3u,
           let tri = r2.w < 0.5;
           let r1 = sTri[li * TRI_VEC4 + 1u];
           let es = array<vec3f, 3>(r1.xyz, vec3f(r1.w, r2.xy), vec3f(-r1.x - r1.w, -r1.y - r2.x, 1.0 - r1.z - r2.y));
-          let ms = select(vec3f(0.0), vec3f(sTri[li * TRI_VEC4 + 9u].zw, sTri[li * TRI_VEC4 + 11u].z), P.g.z > 0.5);
+          let ms = select(vec3f(0.0), sTri[li * TRI_VEC4 + 6u].xyz, P.g.z > 0.5);
           let halfBand = vec2f(0.5 * f32(TILE), 0.5 * f32(rowsPerBand));
           for (var bd = u32(y0) / rowsPerBand; bd <= u32(y1) / rowsPerBand; bd++) {
             if (tri) {

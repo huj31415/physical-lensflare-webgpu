@@ -101,10 +101,10 @@ function runExport() {
   const current = chosen.findIndex(r => appliedFit && r.key === sessionFitKey(appliedFit));
   try {
     const settings = { ...exportSettings(), lensId: Math.max(0, current) };
-    const { width, height, cfg } = exportFlareFiles(chosen, getVal('deg'), $('exportPrec').value, settings);
+    const { width, height, cfg, bufferBytes } = exportFlareFiles(chosen, getVal('deg'), $('exportPrec').value, settings);
     showExport(false);
     $('info').dataset.b = `\nExported ${chosen.length} lens${chosen.length === 1 ? '' : 'es'}: ${width} x ${height} RGBA ${$('exportPrec').value} texture, ` +
-      `grid ${cfg.N}, ${cfg.passes.length} compute passes, flare image 1/${cfg.div} resolution`;
+      `grid ${cfg.N}, ${cfg.passes.length} compute passes, flare image 1/${cfg.div} resolution, ${(bufferBytes / 2 ** 20).toFixed(0)} MiB of buffers`;
   } catch (e) {
     console.error(e);
     $('expError').textContent = 'Export failed: ' + e.message;

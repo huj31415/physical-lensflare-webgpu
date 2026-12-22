@@ -52,7 +52,7 @@ function buildFlareExport(M, degree, precision, name) {
   // ---- sections (sizes in floats, all multiples of 4)
   const sections = [
     ['GHOSTS', nG * 4, 'per ghost: [brightness score, surface i, surface j, step count]'],
-    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid, rMin, score, light angle (rad, ascending per ghost)]'],
+    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid (0 = no; else the most grid triangles per channel up to the next zone), rMin, score, light angle (rad, ascending per ghost)]'],
     ['FITS', nGZ * NC * fitTexels * 4, `per ghost, zone and channel (${chNames}): ${T} texels [sensor x, sensor y, aperture x, aperture y] (one per Chebyshev term), then ${tauTexels} texels of log(tau) terms followed by the log(tau) upper clamp`],
     ['MASKS', nGZ * MASK_N * MASK_N, `per ghost and zone: ${MASK_N} x ${MASK_N} grid (row-major, j = v) of max(rho, |sensor| / ROI); <= 1 inside the ghost`],
     ['SUNJ', nGZ * M.SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
@@ -289,7 +289,8 @@ void flareEvalZone(int zone, int channel, vec2 qn, out vec4 sensorAperture, out 
     tv[i] = 2.0 * q.y * tv[i - 1] - tv[i - 2];
   }
   int base = (FLARE_OFS_FITS >> 2) + (zone * FLARE_NUM_CHANNELS + channel) * FLARE_FIT_TEXELS;
-  int tauBase = (base + FLARE_POLY_TERMS) * 4;   // in floats
+  int tauBase = base + FLARE_POLY_TERMS;
+  vec4 lt4 = vec4(0.0);   // four log(tau) terms per texel
   vec4 sa = vec4(0.0);
   float lt = 0.0;
   int t = 0;
@@ -297,12 +298,15 @@ void flareEvalZone(int zone, int channel, vec2 qn, out vec4 sensorAperture, out 
     for (int b = 0; b <= D; b++) {
       float basis = tu[D - b] * tv[b];
       sa += flareTexel(base + t) * basis;
-      lt += flareFloat(tauBase + t) * basis;
+      if ((t & 3) == 0) lt4 = flareTexel(tauBase + (t >> 2));
+      lt += lt4[t & 3] * basis;
       t++;
     }
   }
   sensorAperture = sa;
-  tau = exp(min(lt, flareFloat(tauBase + FLARE_POLY_TERMS)));
+  // the upper clamp follows the last term
+  if ((FLARE_POLY_TERMS & 3) == 0) lt4 = flareTexel(tauBase + (FLARE_POLY_TERMS >> 2));
+  tau = exp(min(lt, lt4[FLARE_POLY_TERMS & 3]));
 }
 
 // Outline mask of one zone (bilinear): <= 1 inside the ghost

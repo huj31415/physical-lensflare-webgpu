@@ -16,7 +16,7 @@ const DENOISE_RADIUS = 2;
 const GRID_MAX = 64;               // largest Hullin grid (cells per side)
 const TILE_LIST_CAP = 1 << 23;     // gather rasterizer: max (primitive, tile) pairs per pass
 const PRIM_CAP = 1 << 19;          // gather rasterizer: max primitives (triangles / splats) per pass
-const PRIM_BYTES = 12 * 16;        // one primitive record (TRI_VEC4 vec4f)
+const PRIM_BYTES = 10 * 16;        // one primitive record (TRI_VEC4 vec4f)
 const MIN_GHOST_SAMPLES = 256;     // smallest and largest per-channel sample count of a budgeted ghost
 const MAX_GHOST_SAMPLES = 1 << 20;
 
