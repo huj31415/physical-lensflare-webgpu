@@ -71,6 +71,17 @@
           <option value="1">Single pass, traced derivatives (compute)</option>
           <option value="2" selected>Single pass, fitted defocus blur (compute)</option>
         </select></label>
+      <label
+        title="Ghosts are drawn as one image per wavelength. Where dispersion pulls the images of red, green and blue far apart, a ghost can get five or seven instead; the ones in between are interpolated from the fit, so no refit is needed. The slider below sets how far apart they have to be.">Wavelengths
+        of dispersive ghosts<select id="wmax">
+          <option value="3">3 (same as the others)</option>
+          <option value="5">Up to 5</option>
+          <option value="7" selected>Up to 7</option>
+        </select></label>
+      <div class="row">
+        <label title="Switches the extra wavelengths of dispersive ghosts on or off for the loaded lens. Every lens fitted in this visit remembers its own choice, and it is exported with it"><input
+            type="checkbox" id="xwave" checked> Extra wavelengths for this lens</label>
+      </div>
       <div id="sl"></div>
       <label
         title="The flare is accumulated at a fraction of the image resolution (ghosts are smooth) and reconstructed when displayed. Cheaper by about the square of the divisor.">Ghost
@@ -106,7 +117,7 @@
       <div class="row">
         <label
           title="Trace five wavelengths (620, 570, 530, 497, 470 nm) instead of rgb. The two extra colours are mixed into R and G, and G and B. Costs about 5/3 frame time. Needs a refit (button below the Lens list)"><input
-            type="checkbox" id="ch5"> 5 wavelengths (instead of R, G, B)</label>
+            type="checkbox" id="ch5"> Fit 5 wavelengths for every ghost</label>
       </div>
       <input type="text" id="coatCustom" value="1.38:1, 2.05:2, 1.65:1" hidden spellcheck="false"
         title="Layers from air to glass. refractive index : optical thickness in quarter waves of the design wavelength (~550 nm), separated by commas. Example: 1.38:1, 2.05:2, 1.65:1">
@@ -198,6 +209,7 @@
   <script src="src/polyFit.js"></script>
   <script src="src/fitPool.js"></script>
   <script src="src/fitCache.js"></script>
+  <script src="src/waves.js"></script>
   <script src="src/shaders.js"></script>
   <script src="src/render.js"></script>
   <script src="src/exportFit.js"></script>

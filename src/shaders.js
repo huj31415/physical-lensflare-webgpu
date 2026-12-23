@@ -38,7 +38,7 @@ const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 //   b: x = 0 exact trace / 1 polynomial (also selects how grid vertices are computed),
 //      y = grid size (grid methods) or poly degree, z = sample count, w = max pupil radius
 //   c: x = iris radius, y = iris blade count, z = image width, w = image height
-//   d: x = sensor->pixel scale K, y = random seed, z = active ghost count, w = poly degree
+//   d: x = sensor->pixel scale K, y = random seed, z = entries of the ghost list, w = poly degree
 //   e: x = zone angle step, y = zone count, z = sensor z, w = energy multiplier
 //   f: x = surface count, y = jitter sample index, z = jitter passes, w = coating mode (0 flat factor, 1 single layer, 2 multilayer table)
 //   g: x = frames already in the history (resolve), y = offset of the rho masks in `coefs`,
@@ -46,7 +46,7 @@ const wgslFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 //          sun derivatives, 2 = single pass with the fitted blur Jacobian), w = unused
 //   h: x = capacity of the gather rasterizer's tile list, y = offset of the sun Jacobians in `coefs`,
 //      z = capacity of the gather rasterizer's primitive list
-//   i: x = spectral channels, y = blade roundness of the iris (0 = polygon, 1 = circle)
+//   i: x = fitted channels, y = blade roundness of the iris (0 = polygon, 1 = circle)
 //
 // Hullin grid vertices (`verts`), VERT_VEC4 vec4f each:
 //   0: sensor xy, aperture xy            1: rho, tau, valid, pupil area per triangle
@@ -77,29 +77,27 @@ struct Params {
 }
 @group(0) @binding(0) var<uniform> P: Params;
 
-// Spectral channels (optics.js CHANNEL_SETS): P.i.x = 3 (R, G, B) or 5. A channel is traced on its own and its
-// energy is added to the R, G and B accumulators with the weights below, so everything after the splat or the
-// gather (resolve, history, display) is RGB.
-const CH_RGB5 = array<vec3f, 5>(${CHANNEL_SETS[5].rgb.map(c => `vec3f(${c.map(wgslFloat).join(', ')})`).join(', ')});
-const CH_WL5 = array<f32, 5>(${CHANNEL_SETS[5].wl.map(wgslFloat).join(', ')});
-const CH_WL3 = array<f32, 3>(${CHANNEL_SETS[3].wl.map(wgslFloat).join(', ')});
+// Wavelengths (waves.js): an entry of the ghost list is a ghost index | wave << 16. A wave is traced on its own and its
+// energy is added to the R, G and B accumulators with the colour of the entry (gridColour in waves.js, packed), so everything
+// after the splat or the gather (resolve, history, display) is RGB. P.i.x = 3 or 5 fitted channels.
+// The list has five parts of P.d.z words: entries, the ends of their samples (cs), colours, and the brightness factors
+// (f32) of vertices evaluated from the fit and of traced ones.
+const WAVE_RGB = array<vec3f, ${WAVES.length}>(${WAVES.map(w => `vec3f(${w.rgb.map(wgslFloat).join(', ')})`).join(', ')});
+const WAVE_LAMBDA = array<f32, ${WAVES.length}>(${WAVES.map(w => wgslFloat(w.wl)).join(', ')});
+// the fitted channel a wave is (of a model with three), or 9: interpolated between the three with the weights WAVE_LAG
+const WAVE_CH = array<u32, ${WAVES.length}>(${WAVES.map(w => w.ch + 'u').join(', ')});
+const WAVE_LAG = array<vec3f, ${WAVES.length}>(${WAVES.map(w => `vec3f(${w.lag.map(wgslFloat).join(', ')})`).join(', ')});
 
-fn numChannels() -> u32 {
-  return u32(P.i.x);
+// RGB of a packed colour (an integer below 2^24, which an f32 holds exactly)
+fn unpackColour(c: u32) -> vec3f {
+  return unpack4x8unorm(c).xyz;
 }
 
-fn chanWeight(c: u32) -> vec3f {
-  if (u32(P.i.x) == 3u) {
-    return vec3f(f32(c == 0u), f32(c == 1u), f32(c == 2u));
+fn waveChannel(wave: u32) -> u32 {
+  if (u32(P.i.x) == 5u) {
+    return wave - ${WAVE_FIRST[5]}u;
   }
-  return CH_RGB5[c];
-}
-
-fn chanLambda(c: u32) -> f32 {
-  if (u32(P.i.x) == 3u) {
-    return CH_WL3[c];
-  }
-  return CH_WL5[c];
+  return WAVE_CH[wave];
 }
 
 // PCG hash and [0,1) random float
@@ -177,9 +175,8 @@ fn splat(i: u32, v: u32) {
   }
 }
 
-// Fixed-point energy v (already scaled) of a spectral channel into the RGB accumulators of a pixel
-fn splatChan(pixel: u32, channel: u32, v: f32) {
-  let w = chanWeight(channel);
+// Fixed-point energy v (already scaled) of colour w into the RGB accumulators of a pixel
+fn splatColour(pixel: u32, w: vec3f, v: f32) {
   if (w.x > 0.0) {
     splat(pixel * 3u, u32(min(v * w.x + 0.5, 4.2e9)));
   }
@@ -200,7 +197,7 @@ fn splatChan(pixel: u32, channel: u32, v: f32) {
 // evalZone as fully unrolled code: the Chebyshev values and the 21 terms are scalars with static
 // indices (dynamic indexing of local arrays goes through memory), a term group is skipped by a
 // uniform check of the degree. Same sums in the same order as the loops it replaces.
-// Outputs: [sensor x, sensor y, aperture x, aperture y, tau]  (tau is stored as log(tau))
+// Outputs: [sensor x, sensor y, aperture x, aperture y, tau]  (tau is stored and returned as log(tau))
 function evalZoneWgsl() {
   const L = [];
   L.push('fn evalZone(zoneIdx: u32, channel: u32, q: vec2f, deg: u32) -> array<f32, 5> {');
@@ -224,7 +221,7 @@ function evalZoneWgsl() {
     }
     if (D > 0) L.push('  }');
   }
-  L.push('  return array<f32, 5>(o0, o1, o2, o3, exp(min(o4, coefs[base + 105u])));');
+  L.push('  return array<f32, 5>(o0, o1, o2, o3, min(o4, coefs[base + 105u]));');
   L.push('}');
   return L.join('\n');
 }
@@ -249,7 +246,7 @@ const VERT_VEC4 = ${VERT_VEC4}u;
 @group(0) @binding(5) var<storage, read_write> acc: array<atomic<u32>>; // fixed-point RGB (x P.g.w)
 @group(0) @binding(6) var<storage, read_write> verts: array<vec4f>;     // Hullin grid vertices
 @group(0) @binding(7) var<storage, read_write> hist: array<vec4f>;      // float history (temporal accumulation)
-@group(0) @binding(8) var<storage, read> ghostList: array<u32>;         // indices of the ghosts that are not culled
+@group(0) @binding(8) var<storage, read> ghostList: array<u32>;         // ghost | wave << 16 for every ghost that is not culled and each of its waves; then more per entry (see above)
 
 // Workgroup copies of data every thread needs
 var<workgroup> sLens: array<vec4f, ${(ext ? MAX_SURFACES_EXT : MAX_SURFACES) * 3}>;   // 3 vec4f x MAX_SURFACES
@@ -270,9 +267,10 @@ fn loadSharedLens(li: u32) {
   }
 }
 
-// index of channel c from the two parts a (channels 0..3) and b (channel 4) of a surface's index record
-fn iorOf(a: vec4f, b: f32, c: u32) -> f32 {
-  return select(a[min(c, 3u)], b, c >= 4u);
+// index of channel c from the two parts a (channels 0..3) and b (channel 4) of a surface's index record. No channel (9):
+// interpolated with the weights lag (exact, as the index is linear in 1 / lambda^2)
+fn iorOf(a: vec4f, b: f32, c: u32, lag: vec3f) -> f32 {
+  return select(select(a[min(c, 3u)], b, c >= 4u), dot(a.xyz, lag), c > 4u);
 }
 
 // Single-layer thin-film reflectance (Hullin 2011 supplement)
@@ -322,9 +320,19 @@ fn coatLUT(elemIdx: u32, side: u32, cosI: f32, channel: u32) -> f32 {
   return mix(lens[base0 + (1u + i) * fv][channel & 3u], lens[base0 + (2u + i) * fv][channel & 3u], x - f32(i));
 }
 
+// the same for a wave: interpolated between the three channels when it is none of them
+fn coatWave(elemIdx: u32, side: u32, cosI: f32, channel: u32, lag: vec3f) -> f32 {
+  if (channel <= 4u) {
+    return coatLUT(elemIdx, side, cosI, channel);
+  }
+  // as logarithms, like the transmittances in gridColour (waves.js), which corrects for what this adds up to
+  let l = log(max(vec3f(coatLUT(elemIdx, side, cosI, 0u), coatLUT(elemIdx, side, cosI, 1u), coatLUT(elemIdx, side, cosI, 2u)), vec3f(1.0e-8)));
+  return exp(clamp(dot(lag, l), min(l.x, min(l.y, l.z)), max(l.x, max(l.y, l.z))));
+}
+
 // Exact sequential trace through one ghost's reflect/refract sequence.
 // Steps come from workgroup memory when every thread of the workgroup shares the ghost.
-fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: bool) -> TraceResult {
+fn trace(ghostIdx: u32, wave: u32, originXY: vec2f, dir0: vec3f, useShared: bool) -> TraceResult {
   var res: TraceResult;
   res.ok = false;
 
@@ -344,7 +352,9 @@ fn trace(ghostIdx: u32, channel: u32, originXY: vec2f, dir0: vec3f, useShared: b
 ${ext ? '  let stepsShared = useShared && stepCount < STEP_SHARED;   // a longer ghost reads its steps from the buffer' : '  let stepsShared = useShared;'}
   let thinFilm = P.f.w > 0.5;       // coating modes 1 and 2 are lossless in transmission
   let multiLayer = P.f.w > 1.5;
-  let lambdaNm = chanLambda(channel);
+  let lambdaNm = WAVE_LAMBDA[wave];
+  let channel = waveChannel(wave);
+  let lag = WAVE_LAG[wave];
 
   for (var i = 1u; i <= stepCount; i++) {
     var packed = 0u;
@@ -399,10 +409,10 @@ ${ext ? '  let stepsShared = useShared && stepCount < STEP_SHARED;   // a longer
     var nBeforeG = 1.0;
     if (elemIdx > 0u) {
       let prevX = sLens[(elemIdx - 1u) * 3u + 2u];
-      nBefore = iorOf(sLens[(elemIdx - 1u) * 3u + 1u], prevX.x, channel);
+      nBefore = iorOf(sLens[(elemIdx - 1u) * 3u + 1u], prevX.x, channel, lag);
       nBeforeG = prevX.z;
     }
-    let nAfter = iorOf(elemIOR, elemX.x, channel);
+    let nAfter = iorOf(elemIOR, elemX.x, channel, lag);
     var n1 = nBefore;
     var n2 = nAfter;
     if ((mode & 1u) == 1u) {
@@ -427,7 +437,7 @@ ${ext ? '  let stepsShared = useShared && stepCount < STEP_SHARED;   // a longer
       // Reflection
       var refl = fresnelR;
       if (multiLayer) {
-        refl = coatLUT(elemIdx, mode & 1u, cosI, channel);
+        refl = coatWave(elemIdx, mode & 1u, cosI, channel, lag);
       } else if (thinFilm) {
         let nCoat = max(sqrt(nBeforeG * elemX.z), COAT_MIN_INDEX);
         let d1 = elemX.y / (4.0 * nCoat);
@@ -522,6 +532,29 @@ fn lookupZones(ghostIdx: u32, L: vec3f) -> ZoneInfo {
 // zones are evaluated at the same q, so no polynomial is ever extrapolated.
 ${evalZoneWgsl()}
 
+// The two zones around a light direction at the normalised pupil coordinate qn, blended with frac:
+// [sensor x, sensor y, aperture x, aperture y, tau] of a wave. A wave that is not fitted is interpolated between the three
+// fitted channels; its tau is that of the colours it stands for, times what it adds to each (see gridColour in waves.js).
+fn evalWave(i0: u32, i1: u32, frac: f32, wave: u32, qn: vec2f, deg: u32) -> array<f32, 5> {
+  let ch = waveChannel(wave);
+  let mixed = ch > 4u;
+  let first = select(ch, 0u, mixed);
+  let last = select(ch, 2u, mixed);
+  var s0 = vec4f(0.0);
+  var s1 = vec4f(0.0);
+  var t = vec2f(0.0);
+  for (var c = first; c <= last; c++) {
+    let e0 = evalZone(i0, c, qn, deg);
+    let e1 = evalZone(i1, c, qn, deg);
+    let w = select(1.0, WAVE_LAG[wave][c % 3u], mixed);
+    s0 += w * vec4f(e0[0], e0[1], e0[2], e0[3]);
+    s1 += w * vec4f(e1[0], e1[1], e1[2], e1[3]);
+    t += select(1.0, WAVE_RGB[wave][c % 3u], mixed) * exp(vec2f(e0[4], e1[4]));
+  }
+  let s = mix(s0, s1, frac);
+  return array<f32, 5>(s.x, s.y, s.z, s.w, mix(t.x, t.y, frac));
+}
+
 // Bilinear lookup of the baked outline grid: max(rho, |sensor| / ROI), <= 1 inside the ghost
 fn evalMask(zoneIdx: u32, q: vec2f) -> f32 {
   let uv = clamp(q * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(1.0)) * f32(MASK_N - 1u);
@@ -540,7 +573,7 @@ fn evalMask(zoneIdx: u32, q: vec2f) -> f32 {
 // Same outputs as trace(), but evaluated from the fitted polynomials and outline mask of the
 // two zones around L. origin is the pupil point in lens space; it is rotated into the zone
 // frame and normalised to that zone's (interpolated) pupil box.
-fn polyTrace(ghostIdx: u32, channel: u32, origin: vec2f, L: vec3f) -> TraceResult {
+fn polyTrace(ghostIdx: u32, wave: u32, origin: vec2f, L: vec3f) -> TraceResult {
   var res: TraceResult;
   res.ok = false;
   let zi = lookupZones(ghostIdx, L);
@@ -551,26 +584,48 @@ fn polyTrace(ghostIdx: u32, channel: u32, origin: vec2f, L: vec3f) -> TraceResul
   let bb = zi.bb;
   let qn = vec2f((2.0 * p.x - bb.x - bb.y) / (bb.y - bb.x), (2.0 * p.y - bb.z - bb.w) / (bb.w - bb.z));
   let deg = u32(P.d.w);
-  let e0 = evalZone(zi.i0, channel, qn, deg);
-  let e1 = evalZone(zi.i1, channel, qn, deg);
-  res.s   = rotv(vec2f(mix(e0[0], e1[0], zi.frac), mix(e0[1], e1[1], zi.frac)), zi.cosPhi, zi.sinPhi);
-  res.a   = rotv(vec2f(mix(e0[2], e1[2], zi.frac), mix(e0[3], e1[3], zi.frac)), zi.cosPhi, zi.sinPhi);
-  res.tau = mix(e0[4], e1[4], zi.frac);
+  let e = evalWave(zi.i0, zi.i1, zi.frac, wave, qn, deg);
+  res.s   = rotv(vec2f(e[0], e[1]), zi.cosPhi, zi.sinPhi);
+  res.a   = rotv(vec2f(e[2], e[3]), zi.cosPhi, zi.sinPhi);
+  res.tau = e[4];
   res.rho = mix(evalMask(zi.i0, qn), evalMask(zi.i1, qn), zi.frac);
   res.ok  = true;
   return res;
 }
 
-// Grid vertex: exact trace (P.b.x = 0) or polynomial (P.b.x = 1)
-fn gridSample(ghostIdx: u32, channel: u32, origin: vec2f, L: vec3f) -> TraceResult {
-  if (P.b.x > 0.5) {
-    return polyTrace(ghostIdx, channel, origin, L);
+// Brightness factor of an entry of the ghost list
+fn gridGain(slot: u32) -> f32 {
+  return bitcast<f32>(ghostList[u32(P.d.z) * select(4u, 3u, P.b.x > 0.5) + slot]);
+}
+
+// Fitted sun Jacobian of a wave between two zones (zone frame, mm per rad)
+fn sunJacobian(i0: u32, i1: u32, frac: f32, wave: u32) -> vec4f {
+  let ch = waveChannel(wave);
+  let mixed = ch > 4u;
+  let first = select(ch, 0u, mixed);
+  let last = select(ch, 2u, mixed);
+  let jz = 4u * u32(P.i.x);   // floats per zone
+  var J = vec4f(0.0);
+  for (var c = first; c <= last; c++) {
+    let j0 = u32(P.h.y) + i0 * jz + c * 4u;
+    let j1 = u32(P.h.y) + i1 * jz + c * 4u;
+    J += select(1.0, WAVE_LAG[wave][c % 3u], mixed) * mix(
+      vec4f(coefs[j0], coefs[j0 + 1u], coefs[j0 + 2u], coefs[j0 + 3u]),
+      vec4f(coefs[j1], coefs[j1 + 1u], coefs[j1 + 2u], coefs[j1 + 3u]), frac);
   }
-  return trace(ghostIdx, channel, origin, L, false);
+  return J;
+}
+
+// Grid vertex: exact trace (P.b.x = 0) or polynomial (P.b.x = 1)
+fn gridSample(ghostIdx: u32, wave: u32, origin: vec2f, L: vec3f) -> TraceResult {
+  if (P.b.x > 0.5) {
+    return polyTrace(ghostIdx, wave, origin, L);
+  }
+  return trace(ghostIdx, wave, origin, L, false);
 }
 
 // ---- Entry: sparse grid vertices (Hullin 2011; traced or polynomial) ---------------------------------------
-// One thread per (ghost slot, channel, grid vertex). Two ways of integrating a finite sun:
+// One thread per (entry of the ghost list, grid vertex): every wave of a ghost has a grid. Two ways of integrating a finite sun:
 //  * mode 0: the light direction is jittered per pass (P.f.y = sample index), one full
 //    trace + raster per pass;
 //  * mode 1 (single pass): the vertex is traced for the centre of the sun and for two
@@ -589,21 +644,19 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
   let gridN = u32(P.b.y);
   let vertsPerSide = gridN + 1u;
   let vertsPerGrid = vertsPerSide * vertsPerSide;
-  let numGhosts = u32(P.d.z);
   let idx = gid.y * nw.x * 64u + gid.x;
 
-  let nch = numChannels();
-  if (idx >= vertsPerGrid * numGhosts * nch) {
+  if (idx >= vertsPerGrid * u32(P.d.z)) {
     return;
   }
 
   let vIdx = idx % vertsPerGrid;
-  let rem = idx / vertsPerGrid;
-  let channel = rem % nch;
-  let ghostSlot = rem / nch;
-  let ghostIdx = ghostList[ghostSlot];
+  let gridSlot = idx / vertsPerGrid;
+  let ghostIdx = ghostList[gridSlot] & 0xFFFFu;
+  let wave = ghostList[gridSlot] >> 16u;
+  let gain = gridGain(gridSlot);
 
-  let outBase = ((ghostSlot * nch + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
+  let outBase = idx * VERT_VEC4;
   verts[outBase + 1u] = vec4f(0.0); // invalid unless traced below
 
   let singlePass = P.g.z > 0.5;
@@ -625,7 +678,7 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
   );
   let origin = rotv(p, zi.cosPhi, zi.sinPhi);
 
-  let res = gridSample(ghostIdx, channel, origin, L);
+  let res = gridSample(ghostIdx, wave, origin, L);
   if (!res.ok) {
     return;
   }
@@ -633,26 +686,21 @@ fn gv(@builtin(global_invocation_id) gid: vec3u,
   // A cell is split into two triangles, each of which carries half of the cell's pupil area
   let triPupilArea = 0.5 * (bb.y - bb.x) * (bb.w - bb.z) / f32(gridN * gridN);
   verts[outBase]      = vec4f(res.s, res.a);
-  verts[outBase + 1u] = vec4f(res.rho, res.tau, 1.0, triPupilArea);
+  verts[outBase + 1u] = vec4f(res.rho, res.tau * gain, 1.0, triPupilArea);
 
   if (P.g.z > 1.5) {
     // Fitted blur (no extra evaluations): the ghost moves rigidly by J u per unit sun offset u,
     // J = d(sensor)/d(light direction) at a fixed iris point, fitted per zone (optics.js).
     // u is taken along (e_theta, e_phi), which is fine as the sun disk is isotropic.
-    let jb = u32(P.h.y) + channel * 4u;
-    let jz = 4u * nch;   // floats per zone
-    let J = mix(
-      vec4f(coefs[jb + zi.i0 * jz], coefs[jb + zi.i0 * jz + 1u], coefs[jb + zi.i0 * jz + 2u], coefs[jb + zi.i0 * jz + 3u]),
-      vec4f(coefs[jb + zi.i1 * jz], coefs[jb + zi.i1 * jz + 1u], coefs[jb + zi.i1 * jz + 2u], coefs[jb + zi.i1 * jz + 3u]),
-      zi.frac) * P.a.w;
+    let J = sunJacobian(zi.i0, zi.i1, zi.frac, wave) * P.a.w;
     verts[outBase + 2u] = vec4f(rotv(J.xy, zi.cosPhi, zi.sinPhi), rotv(J.zw, zi.cosPhi, zi.sinPhi));
     verts[outBase + 3u] = vec4f(0.0);
     verts[outBase + 4u] = vec4f(0.0);
   } else if (singlePass) {
     let T1 = diskFrameT1(L);
     let T2 = cross(L, T1);
-    let r1 = gridSample(ghostIdx, channel, origin, normalize(L + T1 * P.a.w));
-    let r2 = gridSample(ghostIdx, channel, origin, normalize(L + T2 * P.a.w));
+    let r1 = gridSample(ghostIdx, wave, origin, normalize(L + T1 * P.a.w));
+    let r2 = gridSample(ghostIdx, wave, origin, normalize(L + T2 * P.a.w));
     // A failed neighbour trace leaves that derivative at zero (the vertex is simply not smeared that way)
     var ds = vec4f(0.0);
     var da = vec4f(0.0);
@@ -723,7 +771,7 @@ fn numTiles() -> vec2u {
 
 // Triangle record (TRI_VEC4 vec4f, pixel space; a plane is (d/dx, d/dy, value at 0)):
 //   area triangles (mode 0)
-//     r0: bounding box (incl. sun reach)   r1: w0 plane, w1.dx      r2: w1.dy, w1.c, channel, mode
+//     r0: bounding box (incl. sun reach)   r1: w0 plane, w1.dx      r2: w1.dy, w1.c, colour, mode
 //     r3: rho plane, density scale         r4: tau plane, unclipped (without sun blur)
 //     r5: plane of the distance to the iris edge, clip free (for every sun offset)
 //     (sun only)
@@ -733,7 +781,7 @@ fn numTiles() -> vec2u {
 //     (m_i = |Wj_i| for blurred edges; 0 for sharp shared edges)
 //   point splats (mode 1): sub-pixel triangles, or cells much smaller than the sun blur
 //     r0: bounding box   r1: centroid, energy, ellipse area (0 = tent filter)
-//     r2: rim width (pixels), -, channel, mode
+//     r2: rim width (pixels), -, colour, mode
 //     r3: rho, ap, soft edge width (u units)   r4: J^-1 (rows)
 //     r8: d(rho)/du, d(ap.x)/du   r9: d(ap.y)/du, -, -
 //   invalid: r2.w = -1
@@ -965,8 +1013,8 @@ fn buildNodeAt(gs: u32, l: u32, ni: u32, nj: u32) {
 }
 
 // Point-splat record for a pyramid node (its clipping is already in the energy)
-fn nodeRecord(t: ptr<function, Tri>, nd: Node, channel: u32) -> bool {
-  (*t).r[2].z = f32(channel);
+fn nodeRecord(t: ptr<function, Tri>, nd: Node, colour: u32) -> bool {
+  (*t).r[2].z = f32(colour);
   (*t).r[3] = vec4f(-1.0e9, 0.0, 0.0, 0.0);
   return pointRecord(t, nd.c, nd.e, nd.J.xy, nd.J.zw, 2.0 * nd.r);
 }
@@ -1126,7 +1174,7 @@ fn smoothTau(base: u32, vps: u32, N: u32, ci: u32, cj: u32, tri: u32, q: array<v
   return wt * ((tau.x + tau.y + tau.z) / m1);
 }
 
-// triId -> (ghost slot, channel, cell, triangle); same numbering as the hardware path
+// triId -> (entry of the ghost list, cell, triangle); same numbering as the hardware path
 fn buildTri(triId: u32) -> Tri {
   var t: Tri;
   t.ok = false;
@@ -1138,7 +1186,7 @@ fn buildTri(triId: u32) -> Tri {
   let r1 = triId / 2u;
   let cellIdx = r1 % (gridN * gridN);
   let r2 = r1 / (gridN * gridN);
-  let channel = r2 % numChannels();
+  let colour = ghostList[u32(P.d.z) * 2u + min(r2, u32(P.d.z) - 1u)];
 
   let ci = cellIdx % gridN;
   let cj = cellIdx / gridN;
@@ -1164,7 +1212,7 @@ fn buildTri(triId: u32) -> Tri {
       }
       if (nd.r <= SUN_LOD_K * minAxis(nd.J)) {
         let mask = (1u << l) - 1u;
-        if (triIdx == 0u && (ci & mask) == 0u && (cj & mask) == 0u && nodeRecord(&t, nd, channel)) {
+        if (triIdx == 0u && (ci & mask) == 0u && (cj & mask) == 0u && nodeRecord(&t, nd, colour)) {
           setTiles(&t);
           t.ok = true;
         }
@@ -1173,7 +1221,7 @@ fn buildTri(triId: u32) -> Tri {
     }
     let leaf = leafNode(base, vertsPerSide, ci, cj);
     if (leaf.e > 0.0 && leaf.r <= SUN_LOD_K * minAxis(leaf.J)) {
-      if (triIdx == 0u && nodeRecord(&t, leaf, channel)) {
+      if (triIdx == 0u && nodeRecord(&t, leaf, colour)) {
         setTiles(&t);
         t.ok = true;
       }
@@ -1290,7 +1338,7 @@ fn buildTri(triId: u32) -> Tri {
   if (pointMode) {
     // ---- tent filter at the centroid, or (sun) the ellipse c + J u, |u| <= 1
     let third = vec3f(1.0 / 3.0);
-    t.r[2].z = f32(channel);
+    t.r[2].z = f32(colour);
     t.r[3] = vec4f(dot(rhoV, third), (a0.zw + a1.zw + a2.zw) / 3.0, 0.0);
     if (!pointRecord(&t, (q0 + q1 + q2) / 3.0, dot(tauV, third) * b0.w * P.e.w, c1, c2, edge)) {
       return t;
@@ -1316,7 +1364,7 @@ fn buildTri(triId: u32) -> Tri {
     // no clipping anywhere in the triangle (the corners decide); the pixels then skip the rho and iris tests
     let unclipped = max(rhoV.x, max(rhoV.y, rhoV.z)) <= 1.0 && min(irisV.x, min(irisV.y, irisV.z)) >= 0.0;
     t.r[1] = vec4f(e0, e1.x);
-    t.r[2] = vec4f(e1.y, e1.z, f32(channel), 0.0);
+    t.r[2] = vec4f(e1.y, e1.z, f32(colour), 0.0);
     t.r[3] = vec4f(rhoP, b0.w * P.e.w / triArea);
     t.r[4] = vec4f(tauP, select(0.0, 1.0, unclipped));
     t.r[5] = vec4f(irisP, 0.0);
@@ -1361,7 +1409,7 @@ fn buildTri(triId: u32) -> Tri {
         if (clipFree && rad <= SUN_LOD_K * minAxis(vec4f(c1, c2))) {
           var sp: Tri;
           sp.ok = false;
-          sp.r[2].z = f32(channel);
+          sp.r[2].z = f32(colour);
           sp.r[3] = vec4f(-1.0e9, 0.0, 0.0, 0.0);
           if (pointRecord(&sp, cen, dot(tauV, vec3f(1.0 / 3.0)) * b0.w * P.e.w, c1, c2, 2.0 * rad)) {
             setTiles(&sp);
@@ -1436,7 +1484,7 @@ fn pyramid(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u
            @builtin(local_invocation_index) li: u32) {
   let N = u32(P.b.y);
   let gs = wid.y * nw.x + wid.x;
-  if (gs >= u32(P.d.z) * numChannels()) {
+  if (gs >= u32(P.d.z)) {
     return;
   }
   for (var l = 1u; l <= numLevels(N); l++) {
@@ -1529,7 +1577,7 @@ fn tileOverlaps(t: OverlapTest, tx: i32, ty: i32) -> bool {
 // Number of triangles in all grids
 fn numTris() -> u32 {
   let gridN = u32(P.b.y);
-  return gridN * gridN * 2u * u32(P.d.z) * numChannels();
+  return gridN * gridN * 2u * u32(P.d.z);
 }
 
 // ---- Entry: build each primitive record once, append it to the compact list and count its tiles ----
@@ -1861,7 +1909,7 @@ fn shadeTri(k: u32, p: vec2f) -> f32 {
 // offset and unclipped, or inside the flat part of a splat), its contribution over the tile
 // is a plane: value at the tile centre plus a gradient. The loading thread adds that plane to
 // per-tile sums once instead of every pixel evaluating the primitive.
-// Returns (channel, value at the tile centre, d/dx, d/dy) or channel -1.
+// Returns (colour, value at the tile centre, d/dx, d/dy) or colour -1.
 fn tilePlane(o: u32, lo: vec2f, hi: vec2f) -> vec4f {
   let none = vec4f(-1.0, 0.0, 0.0, 0.0);
   let r2 = sTri[o + 2u];
@@ -2107,7 +2155,7 @@ fn gather(@builtin(workgroup_id) group: vec3u,
       let tp = tilePlane(li * TRI_VEC4, tileLo + vec2f(0.5), tileHi - vec2f(0.5));
       var perPixel = true;
       if (tp.x >= 0.0) {
-        planeAddRGB(chanWeight(u32(tp.x)), tp);
+        planeAddRGB(unpackColour(u32(tp.x)), tp);
         perPixel = false;
       } else if (P.g.z > 0.5) {
         let smoothSplat = r2.w > 0.5 && r2.x >= LATTICE_MIN_RIM && sTri[li * TRI_VEC4 + 3u].x < -1.0e8;
@@ -2220,9 +2268,9 @@ fn gather(@builtin(workgroup_id) group: vec3u,
         if (q.x < bb.x || q.y < bb.y || q.x > bb.z || q.y > bb.w) {
           continue;
         }
-        // the spectral channel's colour weights (a dynamic index into a vec3 goes through memory)
-        let ch = u32(sTri[k * TRI_VEC4 + 2u].z + 0.5);
-        let v = shadeTri(k, q) * chanWeight(ch);
+        // the wave's colour weights (a dynamic index into a vec3 goes through memory)
+        let ch = u32(sTri[k * TRI_VEC4 + 2u].z);
+        let v = shadeTri(k, q) * unpackColour(ch);
         if (isLat) {
           lat += v;
         } else {
@@ -2277,10 +2325,10 @@ fn gather(@builtin(workgroup_id) group: vec3u,
 }
 
 // ---- Entry: quasi-Monte Carlo ray splatting (exact trace or polynomial) ------
-// Every ghost owns nch x N workgroup-aligned sample blocks (one per spectral channel; N, a multiple of 64,
-// depends on the ghost: see the sample budget in main.js). ghostList holds the ghost indices, then (from
-// index numGhosts on) the cumulative end of each ghost's blocks, in workgroups. All threads of a workgroup
-// share one (ghost, channel) pair and can share the ghost's step list in workgroup memory.
+// Every entry of the ghost list (a ghost at one wave) owns N workgroup-aligned samples (N, a multiple of 64, depends on
+// the ghost: see the sample budget in main.js). ghostList holds the P.d.z entries, then the cumulative end of each
+// one's samples, in workgroups. All threads of a workgroup share one entry and with it the ghost's step list in
+// workgroup memory.
 var<workgroup> sSlot: u32;
 
 @compute @workgroup_size(64)
@@ -2288,36 +2336,34 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
       @builtin(num_workgroups) nw: vec3u,
       @builtin(workgroup_id) wid: vec3u,
       @builtin(local_invocation_index) li: u32) {
-  let numGhosts = u32(P.d.z);
+  let numEntries = u32(P.d.z);
   let wgIdx = wid.y * nw.x + wid.x;
   if (li == 0u) {
     var lo = 0u;
-    var hi = numGhosts;
-    while (lo < hi) {   // first ghost whose blocks end after this workgroup
+    var hi = numEntries;
+    while (lo < hi) {   // first entry whose samples end after this workgroup
       let mid = (lo + hi) / 2u;
-      if (ghostList[numGhosts + mid] > wgIdx) { hi = mid; } else { lo = mid + 1u; }
+      if (ghostList[numEntries + mid] > wgIdx) { hi = mid; } else { lo = mid + 1u; }
     }
     sSlot = lo;
   }
   workgroupBarrier();
   let wgSlot = sSlot;
-  let valid = wgSlot < numGhosts;
-  let wgGhost = ghostList[min(wgSlot, max(numGhosts, 1u) - 1u)];
+  let valid = wgSlot < numEntries;
+  let wgEntry = ghostList[min(wgSlot, max(numEntries, 1u) - 1u)];
+  let ghostIdx = wgEntry & 0xFFFFu;
+  let wave = wgEntry >> 16u;
   loadSharedLens(li);
-  sSteps[li] = steps[wgGhost * STEP_STRIDE + li];
+  sSteps[li] = steps[ghostIdx * STEP_STRIDE + li];
   workgroupBarrier();
 
   if (!valid) {
     return;
   }
 
-  let wgStart = select(0u, ghostList[numGhosts + wgSlot - 1u], wgSlot > 0u);
-  let numSamples = (ghostList[numGhosts + wgSlot] - wgStart) * 64u / numChannels();   // samples per channel of this ghost
-  let local = (wgIdx - wgStart) * 64u + li;
-
-  let sampleIdx = local % numSamples;
-  let channel = local / numSamples;
-  let ghostIdx = wgGhost;
+  let wgStart = select(0u, ghostList[numEntries + wgSlot - 1u], wgSlot > 0u);
+  let numSamples = (ghostList[numEntries + wgSlot] - wgStart) * 64u;
+  let sampleIdx = (wgIdx - wgStart) * 64u + li;
 
   // R2 sequence over the pupil + random jitter over the light disk
   let seed = ghostIdx * 9781u + u32(P.d.y) * 6271u;
@@ -2345,7 +2391,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
   var tau: f32;
 
   if (P.b.x < 0.5) {
-    let res = trace(ghostIdx, channel, rotv(p, zi.cosPhi, zi.sinPhi), L, true);
+    let res = trace(ghostIdx, wave, rotv(p, zi.cosPhi, zi.sinPhi), L, true);
     if (!res.ok) {
       return;
     }
@@ -2356,11 +2402,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
   } else {
     let deg = u32(P.b.y);
     let qn = q * 2.0 - vec2f(1.0);   // same normalised coordinate in both zones
-    let e0 = evalZone(zi.i0, channel, qn, deg);
-    let e1 = evalZone(zi.i1, channel, qn, deg);
-    sensorPos   = rotv(vec2f(mix(e0[0], e1[0], zi.frac), mix(e0[1], e1[1], zi.frac)), zi.cosPhi, zi.sinPhi);
-    aperturePos = rotv(vec2f(mix(e0[2], e1[2], zi.frac), mix(e0[3], e1[3], zi.frac)), zi.cosPhi, zi.sinPhi);
-    tau = mix(e0[4], e1[4], zi.frac);
+    let e = evalWave(zi.i0, zi.i1, zi.frac, wave, qn, deg);
+    sensorPos   = rotv(vec2f(e[0], e[1]), zi.cosPhi, zi.sinPhi);
+    aperturePos = rotv(vec2f(e[2], e[3]), zi.cosPhi, zi.sinPhi);
+    tau = e[4];
     rho = mix(evalMask(zi.i0, qn), evalMask(zi.i1, qn), zi.frac);
   }
 
@@ -2379,7 +2424,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3u,
     return;
   }
 
-  splatChan(u32(iy * W + ix), channel, energy * P.g.w);
+  splatColour(u32(iy * W + ix), unpackColour(ghostList[numEntries * 2u + wgSlot]), energy * gridGain(wgSlot) * P.g.w);
 }
 
 // ---- Entry: fold this frame's fixed-point buffer into the float history -------

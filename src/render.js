@@ -12,6 +12,7 @@ const MIN_THICKNESS = 1.0;   // sliver thickness, pixels (see buildTri)
 
 @group(0) @binding(1) var<storage, read> verts: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> acc: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> ghostList: array<u32>;
 
 struct HwVertex {
   @builtin(position) pos: vec4f,
@@ -19,10 +20,10 @@ struct HwVertex {
   @location(1) rho: f32,
   @location(2) tau: f32,
   @location(3) @interpolate(flat) gain: f32,
-  @location(4) @interpolate(flat) chan: u32,
+  @location(4) @interpolate(flat) colour: vec3f,
 }
 
-// One vertex invocation per triangle corner: vertex_index -> (ghost, channel, cell, triangle, corner)
+// One vertex invocation per triangle corner: vertex_index -> (entry of the ghost list, cell, triangle, corner)
 @vertex
 fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   var out: HwVertex;
@@ -31,7 +32,7 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   out.rho = 2.0;
   out.tau = 0.0;
   out.gain = 0.0;
-  out.chan = 0u;
+  out.colour = vec3f(0.0);
 
   let gridN = u32(P.b.y);
   let vertsPerSide = gridN + 1u;
@@ -43,9 +44,6 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   let r1 = triId / 2u;
   let cellIdx = r1 % (gridN * gridN);
   let r2 = r1 / (gridN * gridN);
-  let nch = numChannels();
-  let channel = r2 % nch;
-  let ghostSlot = r2 / nch;
 
   let ci = cellIdx % gridN;
   let cj = cellIdx / gridN;
@@ -57,7 +55,7 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
     ic = (cj + 1u) * vertsPerSide + ci;
   }
 
-  let base = (ghostSlot * nch + channel) * vertsPerGrid;
+  let base = r2 * vertsPerGrid;
   let a0 = verts[(base + ia) * VERT_VEC4];
   let b0 = verts[(base + ia) * VERT_VEC4 + 1u];
   let a1 = verts[(base + ib) * VERT_VEC4];
@@ -128,7 +126,7 @@ fn hwVs(@builtin(vertex_index) vi: u32) -> HwVertex {
   out.rho = rhos[corner];
   out.tau = taus[corner];
   out.gain = b0.w / (triArea * scale * scale) * P.e.w * P.g.w;
-  out.chan = channel;
+  out.colour = unpackColour(ghostList[u32(P.d.z) * 2u + r2]);
   return out;
 }
 
@@ -140,7 +138,7 @@ fn hwFs(in: HwVertex) -> @location(0) vec4f {
   let Wi = u32(P.c.z);
   let ix = u32(in.pos.x);
   let iy = u32(in.pos.y);
-  splatChan(iy * Wi + ix, in.chan, in.tau * in.gain);
+  splatColour(iy * Wi + ix, in.colour, in.tau * in.gain);
   return vec4f(0.0);
 }
 `;

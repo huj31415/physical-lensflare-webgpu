@@ -72,38 +72,44 @@ function flareZoneTriangles(M, s) {
   return out;
 }
 
-// The most ghosts and triangles (all channels) of any light angle, with the exported brightness cutoff and intensity
-function flareNeeds(M, s, zoneTris) {
+// The most ghosts, images (a grid per ghost and wave) and triangles of any light angle, with the exported brightness cutoff
+// and intensity. extra: with the extra wavelengths of dispersive ghosts (waves.js)
+function flareNeeds(M, s, zoneTris, extra) {
+  const waveOpts = { max: extra ? s.waveMax : 3, limit: s.waveGap, sunScale: s.sunScale, exposure: s.exposure };
   const pxPerMm = FLARE_SIZE_VIEW.height / 2 / Math.tan(FLARE_SIZE_VIEW.fov * Math.PI / 360) / M.FOCAL_LENGTH;
   const sensorR = 0.5 * Math.hypot(FLARE_SIZE_VIEW.width, FLARE_SIZE_VIEW.height) / pxPerMm;
   const minScore = s.visLevel > 0 ? -Math.log(1 - s.visLevel) / s.exposure * pxPerMm * pxPerMm : 0;
   const NZ = M.NUM_ZONES, Z = M.zones, events = [];
   for (let g = 0; g < M.NUM_GHOSTS; g++) {
+    const nw = ghostWaves(M, g, waveOpts);
     for (let m = 0; m < NZ - 1; m++) {   // the conditions of ghostVisible() in the cull pass
       const z = g * NZ + m, a = z * 8, b = a + 8;
       if (!zoneTris[z] || !zoneTris[z + 1] || Z[b + 7] <= Z[a + 7]) continue;
       if (0.9 * Math.min(Z[a + 5], Z[b + 5]) - 1 > sensorR || Math.max(Z[a + 6], Z[b + 6]) < minScore) continue;
-      const tris = zoneTris[z] * M.NCH;
-      events.push([Z[a + 7], 1, tris], [Z[b + 7], -1, -tris]);
+      const tris = zoneTris[z] * nw;
+      events.push([Z[a + 7], 1, nw, tris], [Z[b + 7], -1, -nw, -tris]);
     }
   }
   events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  let ghosts = 0, tris = 0, slots = 1, prims = 8 * M.NCH;
-  for (const [, dg, dt] of events) {
+  let ghosts = 0, most = 1, grids = 0, tris = 0, slots = M.NCH, prims = 8 * M.NCH;
+  for (const [, dg, dw, dt] of events) {
     ghosts += dg;
+    grids += dw;
     tris += dt;
-    slots = Math.max(slots, ghosts);
+    most = Math.max(most, ghosts);
+    slots = Math.max(slots, grids);
     prims = Math.max(prims, tris);
   }
-  const vertBytes = M.NCH * ((s.grid | 0) + 1) ** 2 * VERT_VEC4 * 16;
+  const vertBytes = ((s.grid | 0) + 1) ** 2 * VERT_VEC4 * 16;
   return {
+    ghosts: most,
     slots: Math.min(slots, Math.floor(FLARE_MAX_BUFFER / vertBytes)),
     prims: Math.min(prims, Math.floor(FLARE_MAX_BUFFER / (FLARE_TRI_VEC4 * 16))),
   };
 }
 
 // s: { grid, sunMode, sunScale, irisOpen, blades, bladeRound, exposure, visLevel, maxWidth, maxHeight, resDiv, upsample }
-// needs: flareNeeds() of the lens; maxSlots: the most ghosts at once of any lens in the pack (the layout of FLARE_SSBO_CTL,
+// needs: flareNeeds() of the lens; maxSlots: the most images at once of any lens in the pack (the layout of FLARE_SSBO_CTL,
 // and so the indirect.<pass> lines, are the same for all of them)
 function flareRasterConfig(M, s, needs, maxSlots = needs.slots) {
   const N = s.grid | 0, G = needs.slots;
@@ -114,30 +120,29 @@ function flareRasterConfig(M, s, needs, maxSlots = needs.slots) {
   const div = Math.max(1, s.resDiv | 0 || 1), upsample = s.upsample ?? 4;
   const gW = Math.ceil(maxW / div), gH = Math.ceil(maxH / div);
   const maxTiles = Math.ceil(gW / GATHER_TILE) * Math.ceil(gH / GATHER_TILE);
-  const NC = M.NCH;
-  const numTris = G * NC * N * N * 2;
+  const numTris = G * N * N * 2;
   const primCap = needs.prims;
   const tileListCap = 1 << 22;
   // work items of the gather: every tile has one (the image is written everywhere), a long list one per GATHER_CHUNK
   const itemCap = maxTiles + Math.ceil(tileListCap / GATHER_CHUNK);
   const partCap = 2048;   // chunks of split tiles whose partial sums can be stored; tiles beyond that are not split
-  const ctlList = 1, ctlArgs = 4 * Math.ceil((1 + maxSlots) / 4), ctlTC = ctlArgs + 8, ctlTO = ctlTC + 2 * maxTiles + 1;
+  const ctlList = 1, ctlColour = ctlList + maxSlots, ctlGain = ctlColour + maxSlots, ctlArgs = 4 * Math.ceil((1 + 3 * maxSlots) / 4), ctlTC = ctlArgs + 8, ctlTO = ctlTC + 2 * maxTiles + 1;
   const ctlPart = ctlTO + maxTiles + 1, ctlItems = ctlPart + maxTiles, ctlMerge = ctlItems + itemCap;
   const ctlSize = ctlMerge + maxTiles;
   const buffers = [
-    ['FLARE_SSBO_CTL', 'ghost count, ghost list, indirect dispatch sizes, tile counters, tile offsets, gather work items (uint)', ctlSize * 4],
-    ['FLARE_SSBO_VERTS', 'grid vertices (5 vec4 each)', G * NC * (N + 1) ** 2 * VERT_VEC4 * 16],
-    ['FLARE_SSBO_NODES', 'sun-blur energy pyramid (2 vec4 per node)', sun ? G * NC * flareNodesPerGrid(N) * 32 : 16],
+    ['FLARE_SSBO_CTL', 'image count, list of images (ghost and wavelength), their colours and brightness factors, indirect dispatch sizes, tile counters, tile offsets, gather work items (uint)', ctlSize * 4],
+    ['FLARE_SSBO_VERTS', 'grid vertices (5 vec4 each)', G * (N + 1) ** 2 * VERT_VEC4 * 16],
+    ['FLARE_SSBO_NODES', 'sun-blur energy pyramid (2 vec4 per node)', sun ? G * flareNodesPerGrid(N) * 32 : 16],
     ['FLARE_SSBO_PRIMS', `primitive records (${FLARE_TRI_VEC4} vec4 each)`, primCap * FLARE_TRI_VEC4 * 16],
     ['FLARE_SSBO_TILES', 'primitive ids per tile (uint)', tileListCap * 4],
     ['FLARE_SSBO_PARTS', 'partial sums of the tiles that several workgroups gather (256 vec4 per chunk)', partCap * GATHER_TILE * GATHER_TILE * 16],
   ];
   const passes = [
-    ['cull', 'FLARE_PASS_CULL', [1, 1], 'pick the visible ghosts, clear the tile counters'],
-    ['vertices', 'FLARE_PASS_GV', flareWg64(G * NC * (N + 1) ** 2), 'grid vertices: polynomial fit, or traced with FLARE_TRACED'],
+    ['cull', 'FLARE_PASS_CULL', [1, 1], 'pick the visible ghosts and their wavelengths, clear the tile counters'],
+    ['vertices', 'FLARE_PASS_GV', flareWg64(G * (N + 1) ** 2), 'grid vertices: polynomial fit, or traced with FLARE_TRACED'],
   ];
   if (sun) {
-    passes.push(['pyramid', 'FLARE_PASS_PYRAMID', [G * NC, 1], 'sun-blur energy pyramid (one workgroup per grid), then which cells are drawn as triangles']);
+    passes.push(['pyramid', 'FLARE_PASS_PYRAMID', [G, 1], 'sun-blur energy pyramid (one workgroup per grid), then which cells are drawn as triangles']);
   }
   passes.push(
     ['primitives', 'FLARE_PASS_PRIMS', flareWg64(numTris), 'triangle / splat records, primitives per tile'],
@@ -147,11 +152,14 @@ function flareRasterConfig(M, s, needs, maxSlots = needs.slots) {
     ['gather', 'FLARE_PASS_GATHER', null, `one workgroup per 16 x 16 tile, several where the list is long, writes the flare image${div > 1 ? ` (1/${div} resolution)` : ''}`, ctlArgs * 4],
     ['merge', 'FLARE_PASS_MERGE', null, 'adds up the tiles that several workgroups gathered', (ctlArgs + 4) * 4],
   );
-  return { N, slots: G, sunMode, sun, traced: !!s.traced, maxW, maxH, div, upsample, maxTiles, numTris, primCap, tileListCap, itemCap, partCap, ctlList, ctlArgs, ctlTC, ctlTO, ctlPart, ctlItems, ctlMerge, buffers, passes, s };
+  return { N, slots: G, ghosts: needs.ghosts, sunMode, sun, traced: !!s.traced, maxW, maxH, div, upsample, maxTiles, numTris, primCap, tileListCap, itemCap, partCap, ctlList, ctlColour, ctlGain, ctlArgs, ctlTC, ctlTO, ctlPart, ctlItems, ctlMerge, buffers, passes, s };
 }
 
-function flareRasterGlsl(cfgs) {
-  const cfg = cfgs[0];
+// #if ... #elif ... #endif over the variants (see buildFlarePack): text(cfg, variant) of each, lines with their line ends
+const flareIfs = (variants, text) => `${variants.map((v, i) => `#${i ? 'elif' : 'if'} ${v.cond}\n${text(v.cfg, v)}`).join('')}#endif`;
+
+function flareRasterGlsl(variants) {
+  const cfg = variants[0].cfg;
   return `// ===========================================================================
 // Lens flare: sparse-grid gather rasterizer (GLSL 4.30 compute), ported from the Lens flare
 // ghost lab. Include from the pass stubs, which define one FLARE_PASS_* each. Needs
@@ -179,7 +187,9 @@ function flareRasterGlsl(cfgs) {
 #define FLARE_MAX_HEIGHT ${cfg.maxH}u
 #define FLARE_MAX_TILES ${cfg.maxTiles}u
 #define FLARE_TILE_LIST_CAP ${cfg.tileListCap}u
-#define FLARE_CTL_LIST ${cfg.ctlList}u
+#define FLARE_CTL_LIST ${cfg.ctlList}u       // images: ghost | wave << 16
+#define FLARE_CTL_COLOUR ${cfg.ctlColour}u    // per image: colour (24 bits)
+#define FLARE_CTL_GAIN ${cfg.ctlGain}u      // per image: factor on the brightness of its vertices (float bits)
 #define FLARE_CTL_ARGS ${cfg.ctlArgs}u        // workgroups of the gather (3 uints, 1 unused) and of the merge (3)
 #define FLARE_CTL_TC ${cfg.ctlTC}u
 #define FLARE_CTL_TO ${cfg.ctlTO}u
@@ -191,12 +201,12 @@ function flareRasterGlsl(cfgs) {
 
 #include "/lib/flare/flare_data.glsl"   // (includes settings.glsl)
 
-// The most ghosts drawn at once and the most primitives: what the lens needs at ${FLARE_SIZE_VIEW.fov} degrees field of view and ${FLARE_SIZE_VIEW.height}p with the
-// exported FLARE_INTENSITY and FLARE_VIS_LEVEL. When more is visible, the cull pass raises the cutoff until it fits.
-${cfgs.map((c, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}
-#define FLARE_MAX_SLOTS ${c.slots}u
+// The most images (a ghost at one wavelength) drawn at once and the most primitives: what the lens needs at ${FLARE_SIZE_VIEW.fov} degrees field of view and ${FLARE_SIZE_VIEW.height}p with the
+// exported FLARE_INTENSITY and FLARE_VIS_LEVEL. When more is visible, the cull pass
+// gives up extra wavelengths, then raises the cutoff until it fits.
+${flareIfs(variants, c => `#define FLARE_MAX_SLOTS ${c.slots}u
 #define FLARE_PRIM_CAP ${c.primCap}u
-`).join('')}#endif
+`)}
 
 #define FLARE_IRIS_RADIUS (FLARE_IRIS_OPEN * FLARE_IRIS_MAX_RADIUS)   // mm
 
@@ -303,7 +313,7 @@ struct TraceResult {
   float tau;   // transmitted fraction
 };
 
-TraceResult polyTrace(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
+TraceResult polyTrace(uint ghostIdx, uint wave, vec2 origin, vec3 L) {
   TraceResult res = TraceResult(false, vec2(0.0), vec2(0.0), 0.0, 0.0);
   FlareZone zi = flareLookup(int(ghostIdx), L);
   if (!zi.ok) {
@@ -312,7 +322,7 @@ TraceResult polyTrace(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
   vec2 p = flareRot(origin, zi.cosPhi, -zi.sinPhi);
   vec4 bb = zi.box;
   vec2 qn = vec2((2.0 * p.x - bb.x - bb.y) / (bb.y - bb.x), (2.0 * p.y - bb.z - bb.w) / (bb.w - bb.z));
-  flarePoly(zi, int(channel), qn, res.s, res.a, res.tau, res.rho);
+  flarePolyWave(zi, int(wave), qn, res.s, res.a, res.tau, res.rho);
   res.ok = true;
   return res;
 }
@@ -421,14 +431,14 @@ Node loadNode(uint k) {
 
 // ---- Primitive records (TRI_VEC4 vec4, pixel space; a plane is (d/dx, d/dy, value at 0)) -----
 //   area triangles (mode 0)
-//     r0: bounding box (incl. sun reach)   r1: w0 plane, w1.dx      r2: w1.dy, w1.c, channel, mode
+//     r0: bounding box (incl. sun reach)   r1: w0 plane, w1.dx      r2: w1.dy, w1.c, colour, mode
 //     r3: rho plane, density scale         r4: tau plane, unclipped (without sun blur)
 //     r5: plane of the distance to the iris edge, clip free (for every sun offset)
 //     (sun) r6: m0, m1, m2, blur minor semi-axis (boundary triangles)   r7: Wj0, Wj1
 //           r8: d(rho)/du, d(iris distance)/du   r9: tau at the corners, -
 //   point splats (mode 1)
 //     r0: bounding box   r1: centroid, energy, ellipse area (0 = tent filter)
-//     r2: rim width (pixels), -, channel, mode   r3: rho, ap, soft edge width (u units)
+//     r2: rim width (pixels), -, colour, mode   r3: rho, ap, soft edge width (u units)
 //     r4: J^-1 (rows)    r8: d(rho)/du, d(ap.x)/du   r9: d(ap.y)/du, -, -
 struct Tri {
   bool ok;
@@ -489,8 +499,8 @@ bool pointRecord(inout Tri t, vec2 c, float energy, vec2 c1, vec2 c2, float spac
 }
 
 // Point-splat record for a pyramid node (its clipping is already in the energy)
-bool nodeRecord(inout Tri t, Node nd, uint channel) {
-  t.r[2].z = float(channel);
+bool nodeRecord(inout Tri t, Node nd, uint colour) {
+  t.r[2].z = float(colour);
   t.r[3] = vec4(-1.0e9, 0.0, 0.0, 0.0);
   return pointRecord(t, nd.c, nd.e, nd.J.xy, nd.J.zw, 2.0 * nd.r);
 }
@@ -676,7 +686,7 @@ vec3 smoothTau(uint base, uint vps, uint N, uint ci, uint cj, uint tri, vec2 q[3
   return wt * ((tau.x + tau.y + tau.z) / m1);
 }
 
-// triId -> (ghost slot, channel, cell, triangle)
+// triId -> (image, cell, triangle)
 Tri buildTri(uint triId) {
   Tri t = makeTri();
 
@@ -687,7 +697,7 @@ Tri buildTri(uint triId) {
   uint r1 = triId / 2u;
   uint cellIdx = r1 % (gridN * gridN);
   uint r2 = r1 / (gridN * gridN);
-  uint channel = r2 % uint(FLARE_NUM_CHANNELS);
+  uint colour = ctl[FLARE_CTL_COLOUR + r2];
 
   uint ci = cellIdx % gridN;
   uint cj = cellIdx / gridN;
@@ -717,7 +727,7 @@ Tri buildTri(uint triId) {
     } else {
       nd = loadNode(r2 * nodesPerGrid(gridN) + levelOffset(gridN, l) + (cj >> l) * levelSize(gridN, l) + (ci >> l));
     }
-    t.ok = nodeRecord(t, nd, channel);
+    t.ok = nodeRecord(t, nd, colour);
     return t;
   }
 
@@ -830,7 +840,7 @@ Tri buildTri(uint triId) {
   if (pointMode) {
     // tent filter at the centroid, or (sun) the ellipse c + J u, |u| <= 1
     vec3 third = vec3(1.0 / 3.0);
-    t.r[2].z = float(channel);
+    t.r[2].z = float(colour);
     t.r[3] = vec4(dot(rhoV, third), (a0.zw + a1.zw + a2.zw) / 3.0, 0.0);
     if (!pointRecord(t, (q0 + q1 + q2) / 3.0, dot(tauV, third) * b0.w * fEnergy, c1, c2, edge)) {
       return t;
@@ -854,7 +864,7 @@ Tri buildTri(uint triId) {
     vec3 irisV = vec3(s0.x, s1.x, s2.x);
     vec3 irisP = attrPlane(irisV, e0, e1);
     t.r[1] = vec4(e0, e1.x);
-    t.r[2] = vec4(e1.y, e1.z, float(channel), 0.0);
+    t.r[2] = vec4(e1.y, e1.z, float(colour), 0.0);
     t.r[3] = vec4(rhoP, b0.w * fEnergy / triArea);
     t.r[5] = vec4(irisP, 0.0);
     // no clipping anywhere in the triangle
@@ -895,7 +905,7 @@ Tri buildTri(uint triId) {
         float rad = sqrt(max(dot(q0 - cen, q0 - cen), max(dot(q1 - cen, q1 - cen), dot(q2 - cen, q2 - cen))));
         if (clipFree && rad <= SUN_LOD_K * minAxis(vec4(c1, c2))) {
           Tri sp = makeTri();
-          sp.r[2].z = float(channel);
+          sp.r[2].z = float(colour);
           sp.r[3] = vec4(-1.0e9, 0.0, 0.0, 0.0);
           if (pointRecord(sp, cen, dot(tauV, vec3(1.0 / 3.0)) * b0.w * fEnergy, c1, c2, 2.0 * rad)) {
             sp.ok = true;
@@ -1024,24 +1034,22 @@ bool tileOverlaps(OverlapTest t, int tx, int ty) {
 }
 
 uint numTris() {
-  return FLARE_GRID * FLARE_GRID * 2u * ctl[0] * uint(FLARE_NUM_CHANNELS);
-}
-
-// what spectral channel c adds to (R, G, B)
-vec3 chanRGB(uint c) {
-  return FLARE_CH_RGB[c];
+  return FLARE_GRID * FLARE_GRID * 2u * ctl[0];
 }
 
 // ============================================================================================
 // Passes
 // ============================================================================================
 #ifdef FLARE_PASS_CULL
-// Visible ghosts (zone valid, can reach the image, bright enough) and cleared tile counters
+// Visible ghosts (zone valid, can reach the image, bright enough), the images they are drawn as, and cleared tile counters
 layout(local_size_x = 256) in;
-shared uint sTris[FLARE_NUM_GHOSTS];     // per ghost: most triangles per channel at this light angle, 0 = not visible
-shared float sScore[FLARE_NUM_GHOSTS];   // and its brightness
+shared uint sTris[FLARE_NUM_GHOSTS];     // per ghost: most triangles per image at this light angle, 0 = not visible
+shared float sScore[FLARE_NUM_GHOSTS];   // its brightness
+shared float sGap[FLARE_NUM_GHOSTS];     // the gap between its colours (0 if it is too dim for extra wavelengths)
+shared vec3 sTint[FLARE_NUM_GHOSTS];     // the relative transmittances of its colours
+shared uint sSlot[FLARE_NUM_GHOSTS];     // its first image | number of images << 16 (0: none)
 
-void ghostVisible(int g, float theta, float sensorR, float minScore) {
+void ghostVisible(int g, float theta, float sensorR, float minScore, float waveScore) {
   sTris[g] = 0u;
   int za = (FLARE_OFS_ZONES >> 2) + g * FLARE_NUM_ZONES * 2 + 1;   // per zone: triangles, rMin, score, light angle (ascending)
   // the two zones around the light angle, as flareLookup()
@@ -1064,6 +1072,10 @@ void ghostVisible(int g, float theta, float sensorR, float minScore) {
   if (z0.x >= 0.5 && z1.x >= 0.5 && 0.9 * min(z0.y, z1.y) - 1.0 <= sensorR && score >= minScore) {
     sTris[g] = uint(z0.x + 0.5);
     sScore[g] = score;
+    int tz = (FLARE_OFS_TINT >> 2) + g * FLARE_NUM_ZONES;
+    vec4 tint = mix(flareTexel(tz + lo), flareTexel(tz + hi), (theta - z0.w) / (z1.w - z0.w));
+    sTint[g] = tint.rgb;
+    sGap[g] = flareGhost(g).x >= waveScore ? tint.w : 0.0;
   }
 }
 
@@ -1089,56 +1101,88 @@ void main() {
   // score of a ghost of output level x: scoreScale * -log(1 - x)
   float scoreScale = fK * fK * float(FLARE_RES_DIV * FLARE_RES_DIV) / (FLARE_INTENSITY * max(fFade, 1.0e-6));
   float minScore = FLARE_VIS_LEVEL > 0.0 ? -log(1.0 - FLARE_VIS_LEVEL) * scoreScale : 0.0;
+  // the peak score of a ghost that is just bright enough for extra wavelengths, at ${WAVE_VIEW.height}p and ${WAVE_VIEW.fov} degrees field of view
+  float waveK = ${glslFloat(WAVE_VIEW.height / 2 / Math.tan(WAVE_VIEW.fov * Math.PI / 360))} / FLARE_FOCAL_LENGTH;
+  float waveScore = ${glslFloat(-Math.log(1 - WAVE_MIN_LEVEL))} * waveK * waveK / FLARE_INTENSITY;
   // one thread per ghost
   for (uint g = li; g < uint(FLARE_NUM_GHOSTS); g += 256u) {
     if (fEnergy > 0.0) {
-      ghostVisible(int(g), theta, sensorR, minScore);
+      ghostVisible(int(g), theta, sensorR, minScore, waveScore);
     } else {
       sTris[g] = 0u;
     }
   }
   WG_BARRIER
-  if (li != 0u) {
-    return;
-  }
-  // More than the buffers hold (a higher intensity, a lower cutoff, a smaller screen): raise the cutoff until it fits.
-  // (Running out of room later would drop parts of random ghosts, others in every frame.)
-  for (uint pass = 0u; pass < 64u; pass++) {
-    uint n = 0u;
-    uint tris = 0u;
-    for (uint g = 0u; g < uint(FLARE_NUM_GHOSTS); g++) {
-      if (sTris[g] != 0u && sScore[g] >= minScore) {
-        n++;
-        tris += sTris[g] * uint(FLARE_NUM_CHANNELS);
+  if (li == 0u) {
+    // More than the buffers hold (a higher intensity, a lower cutoff, a smaller screen): fewer wavelengths, then a higher cutoff,
+    // until it fits. (Running out of room later would drop parts of random ghosts, others in every frame.)
+    float waveLimit = FLARE_WAVELENGTH_GAP;
+    for (uint pass = 0u; pass < 96u; pass++) {
+      uint n = 0u;
+      uint tris = 0u;
+      bool extra = false;
+      for (int g = 0; g < FLARE_NUM_GHOSTS; g++) {
+        if (sTris[g] != 0u && sScore[g] >= minScore) {
+          uint nw = uint(flareWaveCount(sGap[g], waveLimit));
+          extra = extra || nw > uint(FLARE_NUM_CHANNELS);
+          n += nw;
+          tris += sTris[g] * nw;
+        }
+      }
+      if (n <= FLARE_MAX_SLOTS && tris <= FLARE_PRIM_CAP) {
+        break;
+      }
+      if (extra) {
+        waveLimit *= 1.25;
+      } else {
+        minScore = max(minScore * 1.15, 0.0004 * scoreScale);   // (0.1 / 255)
       }
     }
-    if (n <= FLARE_MAX_SLOTS && tris <= FLARE_PRIM_CAP) {
-      break;
+    // the list keeps the order of the ghosts
+    uint n = 0u;
+    for (int g = 0; g < FLARE_NUM_GHOSTS; g++) {
+      uint nw = uint(flareWaveCount(sGap[g], waveLimit));
+      bool draw = sTris[g] != 0u && sScore[g] >= minScore && n + nw <= FLARE_MAX_SLOTS;
+      sSlot[g] = draw ? n | (nw << 16) : 0u;
+      n += draw ? nw : 0u;
     }
-    minScore = max(minScore * 1.15, 0.0004 * scoreScale);   // (0.1 / 255)
+    ctl[0] = n;
   }
-  // the list keeps the order of the ghosts
-  uint n = 0u;
-  for (uint g = 0u; g < uint(FLARE_NUM_GHOSTS); g++) {
-    if (sTris[g] != 0u && sScore[g] >= minScore && n < FLARE_MAX_SLOTS) {
-      ctl[FLARE_CTL_LIST + n] = g;
-      n++;
+  WG_BARRIER
+  for (uint g = li; g < uint(FLARE_NUM_GHOSTS); g += 256u) {
+    uint nw = sSlot[g] >> 16;
+    for (uint k = 0u; k < nw; k++) {
+      uint slot = (sSlot[g] & 0xFFFFu) + k;
+      int wave = flareWaveFirst(int(nw)) + int(k);
+      float gain;
+      ctl[FLARE_CTL_LIST + slot] = g | (uint(wave) << 16);
+      ctl[FLARE_CTL_COLOUR + slot] = flareGridColour(sTint[g], wave, FLARE_TRACED != 0, gain);
+      ctl[FLARE_CTL_GAIN + slot] = floatBitsToUint(gain);
     }
   }
-  ctl[0] = n;
 }
 #endif
 
 #ifdef FLARE_PASS_GV
-// One thread per (ghost slot, channel, grid vertex)
+// One thread per (image, grid vertex)
 layout(local_size_x = 64) in;
 
 #if FLARE_TRACED
 // ---- Exact sequential trace through one ghost's reflect / refract sequence -----------------
 shared vec4 sLens[FLARE_NUM_SURFACES * 3];   // per surface: [z, radius, semi-aperture, is iris], [n of channels 0..3], [n of channel 4, coating lambda0, n of the middle channel, 0]
 
-float chanIndex(vec4 b, vec4 c, uint ch) {
-  return ch < 4u ? b[ch] : c.x;
+// index of refraction of a channel, or (9) interpolated with the weights lag: exact, as it is linear in 1 / lambda^2
+float chanIndex(vec4 b, vec4 c, int ch, vec3 lag) {
+  return ch > 4 ? dot(b.xyz, lag) : ch < 4 ? b[ch] : c.x;
+}
+
+float coatWave(int k, int side, float cosI, int ch, vec3 lag) {
+  if (ch <= 4) {
+    return flareCoatReflectance(k, side, cosI, ch);
+  }
+  // as logarithms, like the transmittances in flareGridColour(), which corrects for what this adds up to
+  vec3 l = log(max(vec3(flareCoatReflectance(k, side, cosI, 0), flareCoatReflectance(k, side, cosI, 1), flareCoatReflectance(k, side, cosI, 2)), 1.0e-8));
+  return exp(clamp(dot(lag, l), min(l.r, min(l.g, l.b)), max(l.r, max(l.g, l.b))));
 }
 
 const float COAT = ${glslFloat(COAT_FLAT)};             // flat coating factor (coating mode 0)
@@ -1174,7 +1218,7 @@ float coatedReflectance(float cos0, float lambdaNm, float d1, float n0, float n1
 
 // Same outputs as polyTrace: sensor and iris-plane positions (mm), rho (max squared normalised
 // radius over the elements, <= 1 = passes) and tau (reflected / transmitted fraction)
-TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
+TraceResult trace(uint ghostIdx, uint wave, vec2 originXY, vec3 dir0) {
   TraceResult res = TraceResult(false, vec2(0.0), vec2(0.0), 0.0, 0.0);
   vec3 o = vec3(originXY, 0.0);
   vec3 d = dir0;
@@ -1183,7 +1227,9 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
   vec2 aperturePos = vec2(0.0);
   int stepCount = flareStep(int(ghostIdx), 0);
   bool thinFilm = FLARE_COAT_MODE > 0;
-  float lambdaNm = FLARE_CH_LAMBDA[channel];
+  float lambdaNm = FLARE_WAVE_LAMBDA[wave];
+  int channel = flareWaveChannel(int(wave));
+  vec3 lag = FLARE_WAVE_LAG[wave];
 
   for (int i = 1; i <= stepCount; i++) {
     uint stepBits = uint(flareStep(int(ghostIdx), i));   // ('packed' is reserved in GLSL)
@@ -1228,10 +1274,10 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
     if (elemIdx > 0u) {
       vec4 prevIOR = sLens[(elemIdx - 1u) * 3u + 1u];
       vec4 prevX = sLens[(elemIdx - 1u) * 3u + 2u];
-      nBefore = chanIndex(prevIOR, prevX, channel);
+      nBefore = chanIndex(prevIOR, prevX, channel, lag);
       nBeforeG = prevX.z;
     }
-    float nAfter = chanIndex(elemIOR, elemX, channel);
+    float nAfter = chanIndex(elemIOR, elemX, channel, lag);
     float n1 = nBefore;
     float n2 = nAfter;
     if ((mode & 1u) == 1u) {
@@ -1254,7 +1300,7 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
     if ((mode & 2u) != 0u) {
       float refl = fresnelR;
       if (FLARE_COAT_MODE == 2) {
-        refl = flareCoatReflectance(int(elemIdx), int(mode & 1u), cosI, int(channel));
+        refl = coatWave(int(elemIdx), int(mode & 1u), cosI, channel, lag);
       } else if (thinFilm) {
         float nCoat = max(sqrt(nBeforeG * elemX.z), COAT_MIN_INDEX);
         refl = coatedReflectance(cosI, lambdaNm, elemX.y / (4.0 * nCoat), n1, nCoat, n2);
@@ -1285,12 +1331,12 @@ TraceResult trace(uint ghostIdx, uint channel, vec2 originXY, vec3 dir0) {
   return res;
 }
 
-TraceResult gridSample(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
-  return trace(ghostIdx, channel, origin, L);
+TraceResult gridSample(uint ghostIdx, uint wave, vec2 origin, vec3 L) {
+  return trace(ghostIdx, wave, origin, L);
 }
 #else
-TraceResult gridSample(uint ghostIdx, uint channel, vec2 origin, vec3 L) {
-  return polyTrace(ghostIdx, channel, origin, L);
+TraceResult gridSample(uint ghostIdx, uint wave, vec2 origin, vec3 L) {
+  return polyTrace(ghostIdx, wave, origin, L);
 }
 #endif
 
@@ -1309,16 +1355,16 @@ void main() {
   uint vertsPerSide = gridN + 1u;
   uint vertsPerGrid = vertsPerSide * vertsPerSide;
   uint idx = flatIndex();
-  if (idx >= vertsPerGrid * ctl[0] * uint(FLARE_NUM_CHANNELS)) {
+  if (idx >= vertsPerGrid * ctl[0]) {
     return;
   }
   uint vIdx = idx % vertsPerGrid;
-  uint rem = idx / vertsPerGrid;
-  uint channel = rem % uint(FLARE_NUM_CHANNELS);
-  uint ghostSlot = rem / uint(FLARE_NUM_CHANNELS);
-  uint ghostIdx = ctl[FLARE_CTL_LIST + ghostSlot];
+  uint slot = idx / vertsPerGrid;
+  uint ghostIdx = ctl[FLARE_CTL_LIST + slot] & 0xFFFFu;
+  uint wave = ctl[FLARE_CTL_LIST + slot] >> 16;
+  float gain = uintBitsToFloat(ctl[FLARE_CTL_GAIN + slot]);
 
-  uint outBase = ((ghostSlot * uint(FLARE_NUM_CHANNELS) + channel) * vertsPerGrid + vIdx) * VERT_VEC4;
+  uint outBase = idx * VERT_VEC4;
   verts[outBase + 1u] = vec4(0.0);   // invalid unless evaluated below
 
   vec3 L = normalize(fL);
@@ -1330,17 +1376,17 @@ void main() {
   vec2 p = vec2(mix(bb.x, bb.y, float(vIdx % vertsPerSide) / float(gridN)),
                 mix(bb.z, bb.w, float(vIdx / vertsPerSide) / float(gridN)));
   vec2 origin = flareRot(p, zi.cosPhi, zi.sinPhi);
-  TraceResult res = gridSample(ghostIdx, channel, origin, L);
+  TraceResult res = gridSample(ghostIdx, wave, origin, L);
   if (!res.ok) {
     return;
   }
   // a cell is split into two triangles, each carrying half of the cell's pupil area
   float triPupilArea = 0.5 * (bb.y - bb.x) * (bb.w - bb.z) / float(gridN * gridN);
   verts[outBase] = vec4(res.s, res.a);
-  verts[outBase + 1u] = vec4(res.rho, res.tau, 1.0, triPupilArea);
+  verts[outBase + 1u] = vec4(res.rho, res.tau * gain, 1.0, triPupilArea);
 #if FLARE_SUN_MODE == 2
   // fitted blur: the ghost moves rigidly by J u per unit sun offset u
-  mat2 J = flareSunJ(zi, int(channel)) * fSunR;
+  mat2 J = flareSunJWave(zi, int(wave)) * fSunR;
   verts[outBase + 2u] = vec4(J[0], J[1]);
   verts[outBase + 3u] = vec4(0.0);
   verts[outBase + 4u] = vec4(0.0);
@@ -1348,8 +1394,8 @@ void main() {
   // derivatives from two evaluations one sun radius away along orthogonal tangents
   vec3 T1 = diskFrameT1(L);
   vec3 T2 = cross(L, T1);
-  TraceResult t1 = gridSample(ghostIdx, channel, origin, normalize(L + T1 * fSunR));
-  TraceResult t2 = gridSample(ghostIdx, channel, origin, normalize(L + T2 * fSunR));
+  TraceResult t1 = gridSample(ghostIdx, wave, origin, normalize(L + T1 * fSunR));
+  TraceResult t2 = gridSample(ghostIdx, wave, origin, normalize(L + T2 * fSunR));
   vec4 ds = vec4(0.0);
   vec4 da = vec4(0.0);
   vec4 dr = vec4(0.0);
@@ -1430,7 +1476,7 @@ void main() {
   }
   uint N = FLARE_GRID;
   uint gs = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-  if (gs >= ctl[0] * uint(FLARE_NUM_CHANNELS)) {
+  if (gs >= ctl[0]) {
     return;
   }
   uint li = gl_LocalInvocationIndex;
@@ -1826,7 +1872,7 @@ float shadeTri(uint k, vec2 p) {
   return max(tauIn, 0.0) * r3.w * sunCoverage(w, m, sTri[o + 7u], rho, iris, sTri[o + 8u], clipFree);
 }
 
-// Whole-tile fast path: (channel, value at the tile centre, d/dx, d/dy) or channel -1
+// Whole-tile fast path: (colour, value at the tile centre, d/dx, d/dy) or colour -1
 vec4 tilePlane(uint o, vec2 lo, vec2 hi) {
   vec4 none = vec4(-1.0, 0.0, 0.0, 0.0);
   vec4 r2 = sTri[o + 2u];
@@ -1981,7 +2027,7 @@ void main() {
       vec4 tp = tilePlane(li * TRI_VEC4, tileLo + vec2(0.5), tileHi - vec2(0.5));
       bool perPixel = true;
       if (tp.x >= 0.0) {
-        vec3 cw = chanRGB(uint(tp.x + 0.5));
+        vec3 cw = flareUnpackColour(uint(tp.x));
         for (uint c = 0u; c < 3u; c++) {
           if (cw[c] != 0.0) {
             planeAdd(c * 3u, tp.y * cw[c]);
@@ -2062,7 +2108,7 @@ void main() {
           continue;
         }
         float ch = sTri[k * TRI_VEC4 + 2u].z;
-        vec3 v = shadeTri(k, q) * chanRGB(uint(ch + 0.5));
+        vec3 v = shadeTri(k, q) * flareUnpackColour(uint(ch));
         if (isLat) {
           lat += v;
         } else {
@@ -2214,17 +2260,17 @@ vec3 flareUpsample(sampler2D tex, vec2 fragCoord, vec2 viewSize) {
 }
 
 const flarePassName = (program, i) => (i === 0 ? program : `${program}_${String.fromCharCode(96 + i)}`);
-// cfgs: the raster config of every lens, in LENS_ID order
-function flareStubs(cfgs, program = 'prepare') {
-  return cfgs[0].passes.map(([label, def, groups, desc], i) => {
+// variants: see buildFlarePack
+function flareStubs(variants, program = 'prepare') {
+  return variants[0].cfg.passes.map(([label, def, groups, desc], i) => {
     const size = g => `const ivec3 workGroups = ivec3(${g[0]}, ${g[1]}, 1);`;
-    const sizes = cfgs.map(cfg => cfg.passes[i][2]);
+    const sizes = variants.map(v => v.cfg.passes[i][2]);
     let dispatch;
     if (!groups) dispatch = `// indirect dispatch: needs the line indirect.${flarePassName(program, i)} in shaders.properties`;
     else if (sizes.every(g => `${g}` === `${groups}`)) dispatch = size(groups);
-    else dispatch = `#include "/lib/flare/settings.glsl"\n${sizes.map((g, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${size(g)}\n`).join('')}#endif`;
+    else dispatch = `#include "/lib/flare/settings.glsl"\n${flareIfs(variants, cfg => `${size(cfg.passes[i][2])}\n`)}`;
     return [`${flarePassName(program, i)}.csh`, `#version 430
-// Lens flare pass ${i + 1}/${cfgs[0].passes.length}: ${label} (${desc})
+// Lens flare pass ${i + 1}/${variants[0].cfg.passes.length}: ${label} (${desc})
 #define ${def}
 ${dispatch}
 #include "/lib/flare/flare_raster.glsl"
@@ -2232,22 +2278,22 @@ ${dispatch}
   });
 }
 
-// lenses: [{ name, texPath, width, height }], cfgs: their raster configs, both in LENS_ID order
-function flareProperties(lenses, cfgs, precision, program = 'prepare') {
-  const cfg = cfgs[0];
+// lenses: [{ name, texPath, width, height }] in LENS_ID order, settings: flareSettingList()
+function flareProperties(lenses, variants, settings, precision, program = 'prepare') {
+  const cfg = variants[0].cfg;
   const type = precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
   const fmt = precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
   // buffers of the same size for every lens stand outside the #if
-  const shared = cfg.buffers.map((b, i) => cfgs.every(c => c.buffers[i][2] === b[2]));
+  const shared = cfg.buffers.map((b, i) => variants.every(v => v.cfg.buffers[i][2] === b[2]));
   const bufferLines = (c, keep) => c.buffers.map(([, , bytes], i) => (keep(i) ? `bufferObject.${i} = ${bytes}\n` : '')).join('');
-  const lensLines = (l, id) => `customTexture.flareData = ${l.texPath} TEXTURE_2D ${fmt} ${l.width} ${l.height} RGBA ${type}\n${bufferLines(cfgs[id], i => !shared[i])}`;
+  const lensLines = (c, l) => `customTexture.flareData = ${l.texPath} TEXTURE_2D ${fmt} ${l.width} ${l.height} RGBA ${type}\n${bufferLines(c, i => !shared[i])}`;
   return `# Lens flare: merge into shaders.properties (Iris).
 # Storage buffers (bytes); the binding indices are the FLARE_SSBO_* defines in lib/flare/settings.glsl
 ${cfg.buffers.map(([def, desc], i) => `#   ${i} ${def}: ${desc}`).join('\n')}
 ${bufferLines(cfg, i => shared[i])}
 # What depends on the lens: its model data (raw texture, NEAREST, read with texelFetch) and the other buffers. Only those of
-# the selected lens are loaded; Iris evaluates the #if with the value of the shader option.
-${lenses.length > 1 ? `${lenses.map((l, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${lensLines(l, id)}`).join('')}#endif` : lensLines(lenses[0], 0).trimEnd()}
+# the selected lens are loaded; Iris evaluates the #if with the values of the shader options.
+${variants.length > 1 ? flareIfs(variants, (c, v) => lensLines(c, lenses[v.id])) : lensLines(cfg, lenses[0]).trimEnd()}
 
 # Flare image written by the gather and merge passes, ${cfg.div > 1 ? `1/${cfg.div} of the screen size (read it with flareUpsample)` : 'screen size'}; read it as the sampler flareTex
 image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true ${1 / cfg.div} ${1 / cfg.div}
@@ -2257,7 +2303,8 @@ image.flareImg = flareTex RGBA RGBA16F HALF_FLOAT false true ${1 / cfg.div} ${1 
 ${cfg.passes.map(([, , , , offset], i) => (offset === undefined ? '' : `indirect.${flarePassName(program, i)} = 0 ${offset}\n`)).join('')}
 # Settings menu (settings.glsl; names in lang/en_us.lang). Add [FLARE] to the pack's screen= line, and the names of
 # the sliders line to the pack's own sliders= line
-screen.FLARE = ${FLARE_OPTIONS.join(' ')}
+screen.FLARE = ${settings.map(o => o[0]).filter(o => !FLARE_PER_LENS.test(o)).join(' ')} [FLARE_WAVES]
+screen.FLARE_WAVES = ${settings.map(o => o[0]).filter(o => FLARE_PER_LENS.test(o)).join(' ')}
 # sliders = ${FLARE_SLIDERS.join(' ')}
 `;
 }
@@ -2265,9 +2312,9 @@ screen.FLARE = ${FLARE_OPTIONS.join(' ')}
 const flareBufferBytes = cfg => cfg.buffers.reduce((sum, b) => sum + b[2], 0);
 const flareMiB = bytes => (bytes / 2 ** 20).toFixed(0);
 
-// lenses: [{ name, summary, texPath, bin, consts }], cfgs: their raster configs, both in LENS_ID order
-function flareReadme(lenses, cfgs) {
-  const cfg = cfgs[0];
+// lenses: [{ name, summary, texPath, bin, consts }] in LENS_ID order
+function flareReadme(lenses, variants) {
+  const cfg = variants[0].cfg;
   return `Lens flare for shader packs
 Exported by the Lens flare ghost lab: grid ${cfg.N} x ${cfg.N}, sun blur mode ${cfg.sunMode}.
 
@@ -2283,7 +2330,7 @@ ${[
   ['lib/flare/flare_data.json', 'the same layout as JSON'],
   ['lib/flare/flare_raster.glsl', 'the rasterizer: every pass, selected by FLARE_PASS_*'],
   ['lib/flare/flare_upsample.glsl', 'flareUpsample(): reads the flare image at screen resolution'],
-  ...flareStubs(cfgs).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
+  ...flareStubs(variants).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
   ['flare_shaders.properties', 'lines to merge into shaders.properties'],
 ].map(([f, d]) => '  ' + f.padEnd(34) + d).join('\n')}
 
@@ -2299,8 +2346,9 @@ Requirements
     flare_shaders.properties; keep them when you merge it). The buffers have room for the most
     triangles the lens needs at one light angle, at ${FLARE_SIZE_VIEW.fov} degrees field of view and ${FLARE_SIZE_VIEW.height}p with the exported
     FLARE_INTENSITY and FLARE_VIS_LEVEL. When more is visible (a higher intensity, a lower cutoff, a smaller screen), the
-    faintest ghosts are skipped. Export with those settings to get larger buffers.
-${lenses.map((l, id) => `      ${id}  up to ${cfgs[id].slots} of ${l.consts.NUM_GHOSTS} ghosts, ${cfgs[id].primCap} triangles: ${flareMiB(flareBufferBytes(cfgs[id]))} MiB of buffers, ${flareMiB(l.bin.byteLength)} MiB of data`).join('\n')}
+    dispersive ghosts get fewer wavelengths and then the faintest ghosts are skipped. Export with those settings to get larger
+    buffers.
+${variants.map(({ id, extra, cfg: c }) => `      ${id}  ${variants.some(v => v.id === id && v.extra !== extra) ? (extra ? 'extra wavelengths on:  ' : 'extra wavelengths off: ') : ''}up to ${c.ghosts} of ${lenses[id].consts.NUM_GHOSTS} ghosts in ${c.slots} images, ${c.primCap} triangles: ${flareMiB(flareBufferBytes(c))} MiB of buffers, ${flareMiB(lenses[id].bin.byteLength)} MiB of data`).join('\n')}
   * Screens up to ${cfg.maxW} x ${cfg.maxH}; above that the flare is skipped.
 
 Using the result
@@ -2329,6 +2377,11 @@ Settings (lib/flare/settings.glsl, also in Iris's shader options menu)
   FLARE_BLADE_ROUNDNESS  0 = straight blades and sharp corners, 1 = circle
   FLARE_INTENSITY        output scale (the lab's exposure)
   FLARE_VIS_LEVEL        skip ghosts whose brightest zone stays below this output level
+  FLARE_WAVELENGTHS      a ghost is drawn as one image per wavelength: three (red, green, blue) or, where dispersion pulls
+                         those far apart, up to this many (3 = never more). The ones in between are interpolated
+  FLARE_WAVELENGTH_GAP   how far apart (in widths of the sun) neighbouring colours of a ghost may be before it gets more:
+                         lower = more ghosts with smooth fringes, slower. Ghosts that are never bright keep three
+  FLARE_EXTRA_WAVELENGTHS_<id>   0 = lens <id> never gets more than three
   FLARE_UPSAMPLE         0 nearest, 1 bilinear, 2 Catmull-Rom, 3 Catmull-Rom without overshoot, 4 B-spline
   FLARE_TRACED           grid vertices: 0 = polynomial fit, 1 = traced through the lens surfaces (the lab's traced
                          sparse grid: no fit error, slower vertex pass; needs an f32 export)
@@ -2406,8 +2459,8 @@ function makeZip(files) {
 }
 
 // ---- Settings menu -------------------------------------------------------------------------
-const FLARE_OPTIONS = ['LENS_ID', 'FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADES', 'FLARE_BLADE_ROUNDNESS', 'FLARE_VIS_LEVEL', 'FLARE_UPSAMPLE', 'FLARE_TRACED'];
-const FLARE_SLIDERS = ['FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADE_ROUNDNESS', 'FLARE_VIS_LEVEL'];
+const FLARE_PER_LENS = /^FLARE_EXTRA_WAVELENGTHS_/;   // options that exist once per lens (on a screen of their own)
+const FLARE_SLIDERS = ['FLARE_INTENSITY', 'FLARE_SUN_SCALE', 'FLARE_IRIS_OPEN', 'FLARE_BLADE_ROUNDNESS', 'FLARE_VIS_LEVEL', 'FLARE_WAVELENGTH_GAP'];
 
 // The choices of an option: the presets and the exported value, sorted, as GLSL literals
 function flareChoices(value, presets, isInt) {
@@ -2430,10 +2483,14 @@ function flareSettingList(lenses, s, precision) {
     ['FLARE_BLADES', 'Iris blades', flareChoices(s.blades, [0, ...IRIS_BLADES], true), '0 = circular'],
     ['FLARE_BLADE_ROUNDNESS', 'Blade roundness', flareChoices(s.bladeRound ?? 0, [0, 0.04, 0.08, 0.12, 0.16, 0.2, 0.3, 0.4, 0.5, 0.75, 1]), '0 = straight blades, 1 = circle'],
     ['FLARE_VIS_LEVEL', 'Faint ghost cutoff', flareChoices(s.visLevel, [0, 0.25, 0.5, 1, 2, 4].map(k => k / 255)), 'ghosts below this output level are skipped'],
+    ['FLARE_WAVELENGTHS', 'Wavelengths of dispersive ghosts', fixed(s.waveMax, [3, 5, 7]), 'the most images of a ghost whose colours come apart',
+      { 3: '3 (same as the others)', 5: 'Up to 5', 7: 'Up to 7' }],
+    ['FLARE_WAVELENGTH_GAP', 'Colour gap before extra wavelengths', flareChoices(s.waveGap, [0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 10]), 'in widths of the sun: lower = smoother fringes on more ghosts, slower'],
     ['FLARE_UPSAMPLE', 'Flare upsampling', fixed(s.upsample ?? 4, [0, 1, 2, 3, 4]), 'used when the flare image is below screen resolution',
       ['Nearest', 'Bilinear', 'Catmull-Rom', 'Catmull-Rom, no overshoot', 'B-spline']],
     ['FLARE_TRACED', 'Grid vertices', fixed(s.traced && precision !== 'f16' ? 1 : 0, precision === 'f16' ? [0] : [0, 1]), 'traced needs the f32 texture',
       ['Polynomial fit', 'Traced']],
+    ...lenses.map((l, id) => [`FLARE_EXTRA_WAVELENGTHS_${id}`, l.name, fixed(l.xwave === false ? 0 : 1, [0, 1]), `extra wavelengths for the dispersive ghosts of lens ${id}`, ['Off', 'On']]),
   ];
 }
 
@@ -2453,7 +2510,7 @@ ${cfg.buffers.map(([def], i) => `#define ${def} ${i}`).join('\n')}
 }
 
 function flareLang(settings) {
-  const lines = ['# Lens flare settings (merge into the pack\'s lang/en_us.lang)', 'screen.FLARE=Lens flare'];
+  const lines = ['# Lens flare settings (merge into the pack\'s lang/en_us.lang)', 'screen.FLARE=Lens flare', 'screen.FLARE_WAVES=Extra wavelengths per lens'];
   for (const [name, label, { value, choices }, comment, names] of settings) {
     lines.push(`option.${name}=${label}`, `option.${name}.comment=${comment[0].toUpperCase()}${comment.slice(1)}`);
     if (name === 'FLARE_BLADES') lines.push(`value.${name}.0=Circle`);
@@ -2465,12 +2522,23 @@ function flareLang(settings) {
 // ---- The pack ------------------------------------------------------------------------------
 const FLARE_MAX_TEX_HEIGHT = 16384;
 
-// lenses: [{ M, name, summary }] in LENS_ID order. Everything for a shader pack, as [path, content] pairs (paths relative
+// lenses: [{ M, name, summary, xwave }] in LENS_ID order (xwave: its extra wavelengths are switched on at first). Everything for a shader pack, as [path, content] pairs (paths relative
 // to shaders/)
 function buildFlarePack(lenses, degree, precision, settings) {
+  settings = { waveMax: 3, waveGap: 1.5, ...settings };
   const zoneTris = lenses.map(l => flareZoneTriangles(l.M, settings));
-  const needs = lenses.map((l, id) => flareNeeds(l.M, settings, zoneTris[id]));
-  const maxSlots = Math.max(...needs.map(n => n.slots));
+  // What the buffers are sized for: one or two variants per lens, with extra wavelengths and without. cond is the #if
+  // condition; the first one that holds counts
+  const variants = [];
+  lenses.forEach((l, id) => {
+    const [off, on] = [false, true].map(extra => flareNeeds(l.M, settings, zoneTris[id], extra));
+    if (on.slots > off.slots || on.prims > off.prims) {
+      variants.push({ id, extra: true, needs: on, cond: `LENS_ID == ${id} && FLARE_EXTRA_WAVELENGTHS_${id} == 1 && FLARE_WAVELENGTHS > 3` });
+    }
+    variants.push({ id, extra: false, needs: off, cond: `LENS_ID == ${id}` });
+  });
+  const maxSlots = Math.max(...variants.map(v => v.needs.slots));
+  variants.forEach(v => { v.cfg = flareRasterConfig(lenses[v.id].M, settings, v.needs, maxSlots); });
   const data = lenses.map((l, id) => {
     // the cull pass reads the triangle counts from the zones, in place of the flag that says they are valid
     const zones = l.M.zones.slice();
@@ -2479,8 +2547,7 @@ function buildFlarePack(lenses, degree, precision, settings) {
     if (ex.height > FLARE_MAX_TEX_HEIGHT) throw new Error(`the data texture of ${l.name} would be ${ex.height} rows (limit ${FLARE_MAX_TEX_HEIGHT}): keep fewer ghosts`);
     return { name: l.name, summary: l.summary, ...ex, texPath: `flare/flare_data_${id}_${precision}.bin` };
   });
-  const cfgs = lenses.map((l, id) => flareRasterConfig(l.M, settings, needs[id], maxSlots));
-  const cfg = cfgs[0];
+  const cfg = variants[0].cfg;
   const list = flareSettingList(lenses, settings, precision);
   const json = { precision, lenses: data.map((l, id) => ({ id, ...l.manifest, texture: { file: l.texPath, ...l.manifest.texture } })) };
   const files = [
@@ -2488,13 +2555,14 @@ function buildFlarePack(lenses, degree, precision, settings) {
     ['lib/flare/settings.glsl', flareSettingsGlsl(cfg, list)],
     ['lib/flare/flare_data.glsl', flareGlsl(data, precision, data[0].width)],
     ['lib/flare/flare_data.json', JSON.stringify(json, null, 2)],
-    ['lib/flare/flare_raster.glsl', flareRasterGlsl(cfgs)],
+    ['lib/flare/flare_raster.glsl', flareRasterGlsl(variants)],
     ['lib/flare/flare_upsample.glsl', flareUpsampleGlsl(cfg)],
-    ...flareStubs(cfgs),
+    ...flareStubs(variants),
     ['lang/en_us.lang', flareLang(list)],
-    ['flare_shaders.properties', flareProperties(data, cfgs, precision)],
-    ['README.txt', flareReadme(data, cfgs)],
+    ['flare_shaders.properties', flareProperties(data, variants, list, precision)],
+    ['README.txt', flareReadme(data, variants)],
   ];
-  // memory: GPU bytes (buffers and data) with each lens selected
-  return { files, cfg, memory: cfgs.map((c, id) => flareBufferBytes(c) + data[id].bin.byteLength) };
+  // memory: GPU bytes (buffers and data) with each lens selected, its extra wavelengths as exported
+  const memory = lenses.map((l, id) => flareBufferBytes(variants.find(v => v.id === id && (!v.extra || l.xwave !== false)).cfg) + data[id].bin.byteLength);
+  return { files, cfg, memory };
 }

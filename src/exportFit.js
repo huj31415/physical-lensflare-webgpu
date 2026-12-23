@@ -56,6 +56,7 @@ function buildFlareExport(M, degree, precision, name) {
     ['FITS', nGZ * NC * fitTexels * 4, `per ghost, zone and channel (${chNames}): ${T} texels [sensor x, sensor y, aperture x, aperture y] (one per Chebyshev term), then ${tauTexels} texels of log(tau) terms followed by the log(tau) upper clamp`],
     ['MASKS', nGZ * MASK_N * MASK_N, `per ghost and zone: ${MASK_N} x ${MASK_N} grid (row-major, j = v) of max(rho, |sensor| / ROI); <= 1 inside the ghost`],
     ['SUNJ', nGZ * M.SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
+    ['TINT', nGZ * 4, 'per ghost and zone: [relative mean transmittance of the three channels, largest gap between neighbouring colours of the ghost over all light angles, in sun widths at sun size 1]'],
     ['LENS', M.NUM_SURFACES * 12, 'per surface: [z, radius, semi-aperture, is iris], [index of channels 0..3], [index of channel 4 (0 with 3 channels), coating lambda0 nm, index of the middle channel, 0]'],
     ['STEPS', nG * stepStride, `per ghost: [count, packed steps...] (bits 0-7 surface, bit 8 reversed, bit 9 reflect)`],
     ['COATLUT', M.coatLUT ? M.coatLUT.length : 0, `multilayer coating table (empty unless COAT_MODE = 2): per surface and incidence side ${COAT_LUT_N + 1} texels, a header [cos of the critical angle of every channel, padded to ${lutF} floats] then ${COAT_LUT_N} samples [reflectance of every channel, padded to ${lutF} floats] at w = i / ${COAT_LUT_N - 1}, w^2 = (cos^2 - cc^2) / (1 - cc^2)`],
@@ -74,6 +75,8 @@ function buildFlareExport(M, degree, precision, name) {
   // ---- fill
   for (let g = 0; g < nG; g++) {
     const [si, sj] = M.ghosts[g];
+    const { tint, gap } = NC === 3 ? ghostColours(M, g) : { tint: new Float32Array(nZ * 3).fill(1), gap: 0 };
+    for (let m = 0; m < nZ; m++) data.set([tint[m * 3], tint[m * 3 + 1], tint[m * 3 + 2], gap], offsets.TINT + (g * nZ + m) * 4);
     data.set([M.ghostScore ? M.ghostScore[g] : 0, si, sj, M.GHOST_STEPS[g].length], offsets.GHOSTS + g * 4);
     const steps = M.GHOST_STEPS[g];
     data[offsets.STEPS + g * stepStride] = steps.length;
@@ -145,13 +148,14 @@ const glslFloat = x => {
 };
 
 // The defines that depend on the fitted data of one lens
-function flareLensDefines({ name, offsets, consts: c, height, texPath }) {
+function flareLensDefines({ name, offsets, consts: c, height, texPath }, id) {
   return `// ${name}
 // Data: ${texPath}
 #define FLARE_TEX_HEIGHT ${height}
 #define FLARE_NUM_GHOSTS ${c.NUM_GHOSTS}
 #define FLARE_NUM_CHANNELS ${c.NUM_CHANNELS}
 #define FLARE_GREEN_CHANNEL ${c.GREEN_CHANNEL}
+#define FLARE_EXTRA_WAVELENGTHS ${c.NUM_CHANNELS === 3 ? `FLARE_EXTRA_WAVELENGTHS_${id}` : '0'}   // interpolated wavelengths for dispersive ghosts
 #define FLARE_NUM_ZONES ${c.NUM_ZONES}
 #define FLARE_STEP_STRIDE ${c.STEP_STRIDE}
 #define FLARE_NUM_SURFACES ${c.NUM_SURFACES}
@@ -176,7 +180,7 @@ function flareGlsl(lenses, precision, width) {
   const fmt = precision === 'f16' ? 'RGBA16F' : 'RGBA32F';
   const type = precision === 'f16' ? 'HALF_FLOAT' : 'FLOAT';
   const c = lenses[0].consts, first = `${lenses[0].texPath} TEXTURE_2D ${fmt} ${width} ${lenses[0].height} RGBA ${type}`;
-  const blocks = lenses.map((lens, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${flareLensDefines(lens)}`).join('');
+  const blocks = lenses.map((lens, id) => `#${id ? 'elif' : 'if'} LENS_ID == ${id}\n${flareLensDefines(lens, id)}`).join('');
   return `// ===========================================================================
 // Lens flare ghost models exported by the Lens flare ghost lab:
 ${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}\n//     ${l.texPath}, ${width} x ${l.height}`).join('\n')}
@@ -334,6 +338,84 @@ void flarePoly(FlareZone z, int channel, vec2 qn, out vec2 sensor, out vec2 aper
   rho = mix(flareEvalMask(z.i0, qn), flareEvalMask(z.i1, qn), z.frac);
 }
 
+// ---- Waves: the images a ghost is drawn as. 0-2: the three fitted wavelengths; 3-7: five wavelengths, 8-14: seven, of which
+// those between the fitted ones have interpolated paths. (A lens fitted at five wavelengths uses 3-7, all of them fitted.)
+const vec3 FLARE_WAVE_RGB[${WAVES.length}] = vec3[${WAVES.length}](${WAVES.map(w => `vec3(${w.rgb.map(glslFloat).join(', ')})`).join(', ')});
+const float FLARE_WAVE_LAMBDA[${WAVES.length}] = float[${WAVES.length}](${WAVES.map(w => glslFloat(w.wl)).join(', ')});   // nm
+// the fitted channel, or 9: interpolated between the three with the weights FLARE_WAVE_LAG
+const int FLARE_WAVE_CH[${WAVES.length}] = int[${WAVES.length}](${WAVES.map(w => w.ch).join(', ')});
+const vec3 FLARE_WAVE_LAG[${WAVES.length}] = vec3[${WAVES.length}](${WAVES.map(w => `vec3(${w.lag.map(glslFloat).join(', ')})`).join(', ')});
+
+int flareWaveFirst(int count) { return count == 3 ? ${WAVE_FIRST[3]} : count == 5 ? ${WAVE_FIRST[5]} : ${WAVE_FIRST[7]}; }
+
+int flareWaveChannel(int wave) {
+#if FLARE_NUM_CHANNELS == 5
+  return wave - ${WAVE_FIRST[5]};
+#else
+  return FLARE_WAVE_CH[wave];
+#endif
+}
+
+// Wavelengths of a ghost: the fewest that keep neighbouring colours within limit sun widths of each other. gap: the
+// ghost's colour gap at sun size 1
+int flareWaveCount(float gap, float limit) {
+#if FLARE_NUM_CHANNELS == 5
+  return 5;
+#elif FLARE_EXTRA_WAVELENGTHS == 0 || FLARE_WAVELENGTHS < 5
+  return 3;
+#else
+  float g = gap / max(FLARE_SUN_SCALE, 0.25);
+  return g <= limit ? 3 : FLARE_WAVELENGTHS < 7 || g * 0.5 <= limit ? 5 : 7;
+#endif
+}
+
+// Colour of an image of one wave (largest component 1, packed into 24 bits) and the factor on the tau of its vertices: of
+// flarePolyWave() or, with traced = true, of a ray traced at the wavelength. tint: relative transmittances of the three
+// fitted colours (section TINT). Red, green and blue keep the brightness of their own fitted wavelength
+uint flareGridColour(vec3 tint, int wave, bool traced, out float gain) {
+  vec3 rgb = FLARE_WAVE_RGB[wave];
+  vec3 e = rgb;
+  gain = max(rgb.r, max(rgb.g, rgb.b));
+  float sum = dot(rgb, tint);
+  if (flareWaveChannel(wave) > 4 && sum > 0.0) {
+    e = rgb * tint;
+    gain = max(e.r, max(e.g, e.b)) / sum;
+    if (traced) {
+      vec3 l = log(max(tint, 1.0e-30));
+      float lw = clamp(dot(l, FLARE_WAVE_LAG[wave]), min(l.r, min(l.g, l.b)), max(l.r, max(l.g, l.b)));
+      gain *= min(sum / exp(lw), 4.0);   // (the colours of a ghost that is about to vanish can differ by any amount)
+    }
+  }
+  uvec3 q = uvec3(e / max(e.r, max(e.g, e.b)) * 255.0 + 0.5);
+  return q.r | (q.g << 8) | (q.b << 16);
+}
+
+vec3 flareUnpackColour(uint c) { return unpackUnorm4x8(c).rgb; }
+
+// flarePoly() of a wave. tau of a wave between the fitted ones: that of each colour times what the wave adds to it
+void flarePolyWave(FlareZone z, int wave, vec2 qn, out vec2 sensor, out vec2 aperture, out float tau, out float rho) {
+  int ch = flareWaveChannel(wave);
+  bool mixed = ch > 4;
+  int last = mixed ? 2 : ch;
+  vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+  vec2 t = vec2(0.0);
+  for (int c = mixed ? 0 : ch; c <= last; c++) {
+    vec4 e0, e1;
+    float t0, t1;
+    flareEvalZone(z.i0, c, qn, e0, t0);
+    flareEvalZone(z.i1, c, qn, e1, t1);
+    float w = mixed ? FLARE_WAVE_LAG[wave][c % 3] : 1.0;
+    s0 += w * e0;
+    s1 += w * e1;
+    t += (mixed ? FLARE_WAVE_RGB[wave][c % 3] : 1.0) * vec2(t0, t1);
+  }
+  vec4 e = mix(s0, s1, z.frac);
+  sensor = flareRot(e.xy, z.cosPhi, z.sinPhi);
+  aperture = flareRot(e.zw, z.cosPhi, z.sinPhi);
+  tau = mix(t.x, t.y, z.frac);
+  rho = mix(flareEvalMask(z.i0, qn), flareEvalMask(z.i1, qn), z.frac);
+}
+
 // Pupil point (lens space, mm) of normalised coordinate qn in the zone's box
 vec2 flarePupilPoint(FlareZone z, vec2 qn) {
   vec2 p = vec2(mix(z.box.x, z.box.y, qn.x * 0.5 + 0.5), mix(z.box.z, z.box.w, qn.y * 0.5 + 0.5));
@@ -346,6 +428,15 @@ mat2 flareSunJ(FlareZone z, int channel) {
   int k = FLARE_OFS_SUNJ >> 2;
   vec4 j = mix(flareTexel(k + z.i0 * FLARE_NUM_CHANNELS + channel), flareTexel(k + z.i1 * FLARE_NUM_CHANNELS + channel), z.frac);
   return mat2(flareRot(j.xy, z.cosPhi, z.sinPhi), flareRot(j.zw, z.cosPhi, z.sinPhi));
+}
+
+mat2 flareSunJWave(FlareZone z, int wave) {
+  int ch = flareWaveChannel(wave);
+  if (ch <= 4) {
+    return flareSunJ(z, ch);
+  }
+  vec3 lag = FLARE_WAVE_LAG[wave];
+  return flareSunJ(z, 0) * lag.x + flareSunJ(z, 1) * lag.y + flareSunJ(z, 2) * lag.z;
 }
 
 // Nearest edge of the iris polygon: distance of p along its normal, that normal, distance of the edges for corners at 1.

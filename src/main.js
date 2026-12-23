@@ -34,6 +34,7 @@ const SLIDERS = [
   ['expo', 'Exposure (log10)', 3, 8, 0.1, 5.5],
   ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 50],
   ['vis', 'Hide ghosts dimmer than (display level /255)', 0, 8, 0.05, 0.5],
+  ['wgap', 'Colour gap before a subdividing wavelengths (sun widths)', 0.25, 10, 0.25, 1.5],
   ['iso', 'Isolate ghost (-1 = all, 0 = brightest)', -1, 100, 1, -1],
   ['grid', 'Sparse grid cells per side', 8, GRID_MAX, 4, 24],
   ['hjit', 'Grid sun-jitter passes per frame (multi-pass)', 1, MAX_JITTER_PASSES, 1, 1],
@@ -58,9 +59,11 @@ for (const [id] of SLIDERS) {
 // Culling by rank changes which ghosts live on the GPU, so it is applied when the slider is released
 // (each fit of this visit remembers its own share, see exportUI.js)
 $('keep').onchange = () => {
-  if (appliedFit) sessionFitSetKeep(appliedFit, getVal('keep'));
+  if (appliedFit) sessionFitSet(appliedFit, { keep: getVal('keep') });
   applyGhostKeep();
 };
+// Extra wavelengths are switched on and off per lens: each fit remembers it, like its ghost share
+$('xwave').onchange = () => { if (appliedFit) sessionFitSet(appliedFit, { xwave: $('xwave').checked }); };
 $('grid').addEventListener('input', () => ensureVertBuffer());
 
 $('title').onclick = () => $('settings').classList.toggle('hidden');
@@ -136,7 +139,7 @@ let computeBindGroups = [], hwBindGroups = [], binBindGroups = [], renderBindGro
 
 let M = null;                 // model on the GPU: the brightest `keep` % of the ghosts of fullModel (optics.js)
 let fullModel = null;         // fitted model with every ghost that can reach the sensor
-let vertCapGrid = 0;          // grid size the Hullin vertex buffer was allocated for
+let vertCapGrid = 0, vertCapCount = 0;   // grid size and number of grids the Hullin vertex buffer was allocated for
 let lensIndex = DEFAULT_LENS;
 let isBusy = true;            // true while loading a lens or benchmarking
 let frameCount = 0, lastFpsTime = performance.now();
@@ -171,13 +174,13 @@ function rebuildBindGroups() {
   ]));
   binBindGroups = [0, 1].map(i => device.createBindGroup({
     layout: binBGL,
-    entries: [[0, param(i)], [5, buf(accBuffers[i])], [6, buf(vertBuffer)],
+    entries: [[0, param(i)], [5, buf(accBuffers[i])], [6, buf(vertBuffer)], [8, buf(ghostListBuffer)],
       [9, buf(tileCountBuffer)], [10, buf(tileOffsetBuffer)], [11, buf(tileListBuffer)],
       [12, buf(nodeBuffer)], [13, { buffer: levelUniform, size: 16 }], [14, buf(primBuffer)]]
       .map(([binding, resource]) => ({ binding, resource })),
   }));
   if (hwPipeline) {
-    hwBindGroups = [0, 1].map(i => bind(hwBGL, [param(i), buf(vertBuffer), buf(accBuffers[i])]));
+    hwBindGroups = [0, 1].map(i => bind(hwBGL, [param(i), buf(vertBuffer), buf(accBuffers[i]), buf(ghostListBuffer)]));
   }
   renderBindGroup = bind(renderPipeline.getBindGroupLayout(0), [buf(renderUniform), buf(histBuffers[0]), buf(histBuffers[1])]);
 }
@@ -311,7 +314,7 @@ function uploadModel(model) {
   stepBuffer = createBufferWithData(stepData, STORAGE);
   zoneBuffer = createBufferWithData(model.zones, STORAGE);
   coefBuffer = createBufferWithData(model.coefs, STORAGE);
-  ghostListBuffer = device.createBuffer({ size: Math.max(16, model.NUM_GHOSTS * 8), usage: STORAGE | GPUBufferUsage.COPY_DST });   // indices, then sample block ends (method 1)
+  ghostListBuffer = device.createBuffer({ size: Math.max(16, model.NUM_GHOSTS * MAX_WAVES * 20), usage: STORAGE | GPUBufferUsage.COPY_DST });   // five words per ghost and wave (see shaders.js)
   vertCapGrid = 0;
   ensureVertBuffer(model);
 }
@@ -321,25 +324,39 @@ const levelSize = (N, l) => (N + (1 << l) - 1) >> l;
 const numLevels = N => { let l = 0; while (levelSize(N, l) > 1) l++; return l; };
 const nodesPerGrid = N => { let n = 0; for (let l = 1; l <= numLevels(N); l++) n += levelSize(N, l) ** 2; return n; };
 
-// Hullin grid vertices: VERT_VEC4 vec4f for every (ghost, channel, grid vertex). The buffer is
+// Number of wavelengths of every kept ghost (waves.js) with the current settings; returns whether it has changed
+function updateWaves(model) {
+  const opts = { max: $('xwave').checked ? getVal('wmax') : 3, limit: getVal('wgap'), sunScale: getVal('sun'), exposure: 10 ** getVal('expo') };
+  const key = Object.values(opts).join();
+  if (model.waveKey === key) return false;
+  model.waveKey = key;
+  model.waves = Uint8Array.from({ length: model.NUM_GHOSTS }, (_, g) => ghostWaves(model, g, opts));
+  model.waveTotal = model.waves.reduce((a, b) => a + b, 0);
+  return true;
+}
+
+// Hullin grid vertices: VERT_VEC4 vec4f for every (ghost, wave, grid vertex). The buffer is
 // sized for the current grid setting (and grown on demand), and the grid slider is limited so
 // that it never exceeds what the device can bind.
 function ensureVertBuffer(model = M) {
   if (!model || !device) return;
+  updateWaves(model);
+  const count = Math.max(1, model.waveTotal);
   const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
-  const bytesPerVertex = Math.max(1, model.NUM_GHOSTS) * model.NCH * VERT_VEC4 * 16;
+  const bytesPerVertex = count * VERT_VEC4 * 16;
   const maxGrid = Math.max(8, Math.min(GRID_MAX, Math.floor(Math.sqrt(limit / bytesPerVertex)) - 1));
   const gridEl = $('grid');
   gridEl.max = maxGrid;
   if (+gridEl.value > maxGrid) { gridEl.value = maxGrid; updateLabel('grid'); }
 
   const want = Math.min(maxGrid, Math.ceil(+gridEl.value / 8) * 8);
-  if (vertBuffer && want <= vertCapGrid) return;
+  if (vertBuffer && want <= vertCapGrid && count <= vertCapCount) return;
   if (vertBuffer) vertBuffer.destroy();
   vertCapGrid = want;
+  vertCapCount = count;
   vertBuffer = device.createBuffer({ size: bytesPerVertex * (want + 1) ** 2, usage: GPUBufferUsage.STORAGE });
   if (nodeBuffer) nodeBuffer.destroy();
-  nodeBuffer = device.createBuffer({ size: Math.max(1, model.NUM_GHOSTS) * model.NCH * nodesPerGrid(want) * 32, usage: GPUBufferUsage.STORAGE });
+  nodeBuffer = device.createBuffer({ size: count * nodesPerGrid(want) * 32, usage: GPUBufferUsage.STORAGE });
   rebuildBindGroups();
 }
 
@@ -432,7 +449,9 @@ async function loadLens(index) {
       setFitProgress(1, 'Uploading');
       if (cacheKey) fitCacheSave(cacheKey, model);   // in the background
     }
-    $('keep').value = sessionFitSave(config, model, getVal('keep'));
+    const own = sessionFitSave(config, model, getVal('keep'));
+    $('keep').value = own.keep;
+    $('xwave').checked = own.xwave;
     updateLabel('keep');
     fullModel = model;
     lensIndex = index;
@@ -463,6 +482,7 @@ async function loadLens(index) {
 // Chooses which ghosts to simulate and uploads their indices.
 function prepareFrame() {
   updateCamera();
+  if (updateWaves(M)) ensureVertBuffer();
   const fade = smoothstep(-0.03, 0.03, cam.sun[1]);
 
   // Visibility cut: a ghost is hidden when its brighter parts stay below `vis` display levels.
@@ -471,18 +491,20 @@ function prepareFrame() {
   const minScore = level > 0 ? (-Math.log1p(-level) / 10 ** getVal('expo')) * pixelScale * pixelScale / Math.max(fade, 1e-6) : 0;
 
   const list = activeGhosts(M, cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'), sensorRadiusMm(), getVal('iso'), minScore);
-  // Sample budget of the splatter: every ghost gets N samples per channel (a multiple of 64), either a fixed
+  // Sample budget of the splatter: every ghost gets N samples per wavelength (a multiple of 64), either a fixed
   // number or one that minimises the error of the tone-mapped image. Samples are uniform over the pupil, so a
   // pixel of value v (flux per pixel x exposure) gets samples in proportion to v and its tone error is
   // exp(-v) * sqrt(v * F / N) for a ghost of flux F. The optimum over all ghosts is N ~ A * (v e^-v)^(2/3)
   // (A the pixels the ghost covers, v its mean pixel value): large dim ghosts and saturated ones need few.
-  const table = new Uint32Array(list.length * 2);
-  table.set(list);
+  // A ghost with more than the fitted wavelengths shares the samples of those among them.
+  const grids = list.reduce((sum, g) => sum + M.waves[g], 0);
+  const table = new Uint32Array(grids * 5), gains = new Float32Array(table.buffer);   // (layout: see shaders.js)
+  const theta = Math.acos(Math.max(-1, Math.min(1, cam.lightDir[2])));
   const budget = $('adapt').checked, cap = budget ? MAX_GHOST_SAMPLES : 2 ** getVal('spp'), perPx = 2 ** getVal('spx');
   const sunRad = SUN_ANGULAR_RADIUS * getVal('sun'), deg = getVal('deg'), expo = 10 ** getVal('expo');
   const irisFrac = Math.min(1, getVal('iris') / M.LENS[M.IRIS_IDX][3]) ** 2;
   const px2 = gScale * gScale;
-  let workgroups = 0;
+  let workgroups = 0, k = 0;
   for (let i = 0; i < list.length; i++) {
     let n = cap;
     if (budget) {
@@ -492,11 +514,21 @@ function prepareFrame() {
       const need = perPx * (px / px2) * Math.max(0.01, v * Math.exp(-v)) ** (2 / 3);
       n = Math.min(cap, Math.max(MIN_GHOST_SAMPLES, Math.ceil(need / 64) * 64));
     }
-    workgroups += M.NCH * n / 64;
-    table[list.length + i] = workgroups;
+    const nw = M.waves[list[i]];
+    n = Math.ceil(n * M.NCH / nw / 64) * 64;
+    const tint = ghostTint(M, list[i], theta);
+    for (let w = 0; w < nw; w++, k++) {
+      workgroups += n / 64;
+      table[k] = list[i] | (WAVE_FIRST[nw] + w) << 16;
+      table[grids + k] = workgroups;
+      const g = gridColour(tint, WAVE_FIRST[nw] + w);
+      table[grids * 2 + k] = g.colour;
+      gains[grids * 3 + k] = g.fit;
+      gains[grids * 4 + k] = g.traced;
+    }
   }
   if (list.length) device.queue.writeBuffer(ghostListBuffer, 0, table);
-  return { count: list.length, key: list.join(), fade, seed: 0, accFrames: 0, workgroups };
+  return { count: list.length, grids, key: list.map(g => g * 8 + M.waves[g]).join(), fade, seed: 0, accFrames: 0, workgroups };
 }
 
 // The flare is accumulated in 32-bit fixed point (no float atomics). The scale is chosen so that the
@@ -511,7 +543,7 @@ function packParams(method, jitterIdx, passes, frame, sunMode) {
     ...cam.lightDir, SUN_ANGULAR_RADIUS * getVal('sun'),
     method === 1 || method === 3 ? 1 : 0, isGrid(method) ? getVal('grid') : getVal('deg'), 2 ** getVal('spp'), M.PUPIL_RADIUS,
     getVal('iris'), getVal('blades'), gw, gh,
-    pixelScale / gScale, frame.seed, frame.count, getVal('deg'),
+    pixelScale / gScale, frame.seed, frame.grids, getVal('deg'),
     M.D_THETA, M.NUM_ZONES, M.Z_SENSOR, frame.fade / passes,
     M.NUM_SURFACES, jitterIdx, passes, M.coatMode,
     frame.accFrames, M.maskBase, sunMode, fixedPointScale(),
@@ -596,25 +628,25 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
     dispatchGroups(pipeline, gx, Math.ceil(n / gx), slot, groups, level);
   };
 
-  const n = frame.count;
+  const n = frame.grids;
   if (n > 0) {
     if (isGrid(method)) {
       const grid = getVal('grid');
-      const numTris = n * M.NCH * grid * grid * 2;
+      const numTris = n * grid * grid * 2;
       for (let k = 0; k < passes; k++) {
-        dispatch(gvPipeline, n * M.NCH * (grid + 1) ** 2, k);
+        dispatch(gvPipeline, n * (grid + 1) ** 2, k);
         if (useHw && hwPipeline) {
           const pass = encoder.beginRenderPass({
             colorAttachments: [{ view: dummyView, loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
           });
           pass.setPipeline(hwPipeline);
           pass.setBindGroup(0, hwBindGroups[bufIdx], [k * PARAM_STRIDE]);
-          pass.draw(n * M.NCH * grid * grid * 2 * 3);
+          pass.draw(n * grid * grid * 2 * 3);
           pass.end();
         } else {
           // Single-pass sun blur: energy pyramid for the level-of-detail splats
           if (singlePass) {
-            dispatchGroups(pyramidPipeline, n * M.NCH, 1, k, binBindGroups);   // one workgroup per grid: all levels, then the cell flags
+            dispatchGroups(pyramidPipeline, n, 1, k, binBindGroups);   // one workgroup per grid: all levels, then the cell flags
           }
           // Gather: build records and count per tile -> prefix sum -> fill -> one workgroup per tile and chunk of its list
           encoder.clearBuffer(tileCountBuffer);
@@ -635,7 +667,7 @@ function encodeScatter(encoder, bufIdx, method, useHw, frame, sunMode = getVal('
 
 // Everything that changes the flare image (display-only settings are excluded).
 function stateSignature(ghostKey) {
-  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'bround', 'deg', 'spp', 'spx', 'gres', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep'];
+  const ids = ['method', 'view', 'raster', 'sunmode', 'blades', 'bround', 'deg', 'spp', 'spx', 'gres', 'iris', 'sun', 'iso', 'grid', 'hjit', 'keep', 'wmax', 'wgap'];
   return JSON.stringify([cam.lightDir.map(v => +v.toFixed(5)), ids.map(getVal), $('adapt').checked, lensIndex, appliedFit ? appliedFit.coat : '', ghostKey]);
 }
 
@@ -695,8 +727,8 @@ function renderFrame() {
       `Focal length ${M.FOCAL_LENGTH.toFixed(1)} mm (${(2 * Math.atan(SENSOR_WIDTH / 2 / M.FOCAL_LENGTH) * 180 / Math.PI).toFixed(0)}° across the image)\n` +
       `Coating: ${M.coatMode === 2 ? M.coatName + ' (transfer matrix)' : M.coatMode === 1 ? 'single layer' : 'flat factor'}\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
-      `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor)\n` + isoInfo +
-      `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / 3 / Math.max(frame.count, 1) / 1024).toFixed(0)}k samples per ghost and channel on average\n` +
+      `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor), ${frame.grids} ghost images of one wavelength\n` + isoInfo +
+      `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / Math.max(frame.grids, 1) / 1024).toFixed(0)}k samples per ghost and wavelength on average\n` +
       `${fps} fps · ` + (M.fitCached ? `fit from cache (took ${(M.fitMs / 1000).toFixed(1)} s)` : `fit took ${(M.fitMs / 1000).toFixed(1)} s`) +
       (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
     lastFpsTime = now;
@@ -736,7 +768,7 @@ $('bench').onclick = async () => {
   }
   const prof = await profilePasses(3, 2);
   if (prof) lines.push(`GPU time per pass, poly grid + fitted blur: ` + prof.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(', ') + ' ms');
-  $('info').dataset.b = `\nBenchmark (scatter + resolve, ${frame.count} ghosts, incl. submit latency):\n` + lines.join('\n');
+  $('info').dataset.b = `\nBenchmark (scatter + resolve, ${frame.count} ghosts in ${frame.grids} images, incl. submit latency):\n` + lines.join('\n');
   isBusy = false;
 };
 
@@ -823,7 +855,7 @@ $('lensSave').onclick = () => {
 const exportSettings = () => ({
   grid: getVal('grid'), sunMode: getVal('sunmode'), sunScale: getVal('sun'),
   irisOpen: getVal('iris') / M.LENS[M.IRIS_IDX][3], blades: getVal('blades'), bladeRound: getVal('bround'), exposure: 10 ** getVal('expo'), visLevel: getVal('vis') / 255,
-  resDiv: getVal('gres'), upsample: getVal('upf'),
+  resDiv: getVal('gres'), upsample: getVal('upf'), waveMax: getVal('wmax'), waveGap: getVal('wgap'),
   // traced grid vertices (method 2) need lens data at full precision
   traced: getVal('method') === 2 && $('exportPrec').value === 'f32',
 });
@@ -888,6 +920,7 @@ const exportSettings = () => ({
         { binding: 0, visibility: STAGE, buffer: { type: 'uniform', hasDynamicOffset: true } },
         { binding: 5, visibility: STAGE, buffer: rw },   // acc
         { binding: 6, visibility: STAGE, buffer: rw },   // verts
+        { binding: 8, visibility: STAGE, buffer: ro },   // ghostList
         { binding: 9, visibility: STAGE, buffer: rw },   // tile counts / cursors
         { binding: 10, visibility: STAGE, buffer: rw },  // tile offsets
         { binding: 11, visibility: STAGE, buffer: rw },  // tile lists
@@ -914,6 +947,7 @@ const exportSettings = () => ({
           { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true } },
           { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: ro },
           { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: rw },
+          { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: ro },
         ],
       });
       hwPipeline = await device.createRenderPipelineAsync({
