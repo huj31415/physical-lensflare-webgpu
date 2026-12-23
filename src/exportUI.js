@@ -30,31 +30,44 @@ function sessionFitSet(config, values) {
   if (entry) Object.assign(entry, values);
 }
 
+// The brightest `keep` % of the ghosts of a fit. An imported one has only the ghosts of its pack: `keep` counts from all
+// the ghosts the fit had (model.imported.total)
+const fitGhostTotal = model => (model.imported ? model.imported.total : model.ranking.length);
+function keptGhosts(model, keep) {
+  const kept = subsetGhosts(model, Math.min(1, keep / 100 * fitGhostTotal(model) / Math.max(1, model.ranking.length)));
+  return model.imported ? Object.assign(kept, { FIT_GHOSTS: model.imported.total, TOTAL_GHOSTS: model.ALL_GHOSTS }) : kept;
+}
+
 const coatingName = model => (model.coatMode === 0 ? 'no coating' : model.coatMode === 1 ? 'single-layer coating' : model.coatName);
 
 // What the popup and the shader menu say about one cached fit
-function describeFit({ config, model, keep, xwave }) {
+// version: that of the current fit code (null: unknown)
+function describeFit({ config, model, keep, xwave }, version = null) {
   const index = pbrtDatStrings.indexOf(config.lens);
   const size = config.fov70 ? '70° FOV' : 'native size';
   const name = `${lensLabel(config.lens, index).replace(/^\d+\.\s*/, '')} [${size}]`;
-  const M = subsetGhosts(model, keep / 100);
+  const M = keptGhosts(model, keep), pack = model.imported, total = fitGhostTotal(model);
+  const share = pack ? Math.min(keep, Math.ceil(100 * M.NUM_GHOSTS / total)) : keep;
   return {
     index, name, M, xwave,
+    fit: { config, keep: share, total, version: pack ? pack.version : version },
     summary: `${M.NUM_GHOSTS} ghosts, ${coatingName(model)}`,
     details: [
-      `${M.NUM_GHOSTS} of ${model.ranking.length} ghosts (brightest ${keep} %)`,
+      `${M.NUM_GHOSTS} of ${total} ghosts (brightest ${share} %)`,
       `${model.NUM_SURFACES} surfaces`,
       `focal length ${model.FOCAL_LENGTH.toFixed(1)} mm`,
       coatingName(model),
       `${model.BASE_ZONES} zones to ${(model.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}° (${config.zauto ? 'auto' : 'manual'})`,
       `${model.NCH} wavelengths`,
       `Abbe numbers ${config.abbe ? 'on' : 'off'}`,
+      ...(pack ? [`imported (${pack.precision}, degree ${pack.degree}${version && pack.version !== version ? ', made with another version of the fit code' : ''})`] : []),
     ].join(' · '),
   };
 }
 
 // The controls back to a cached fit's configuration, and that fit back on the GPU
 function loadCachedFit(config) {
+  const { model } = sessionFits.get(sessionFitKey(config));
   const index = pbrtDatStrings.indexOf(config.lens);
   $('lensSel').value = index;
   ['fov70', 'ch5', 'abbe', 'zauto'].forEach(id => { $(id).checked = config[id]; });
@@ -64,14 +77,15 @@ function loadCachedFit(config) {
   if (!config.zauto) { $('zmax').value = config.zmax; $('zcount').value = config.zcount; }
   showExport(false);
   $('info').dataset.b = '';
-  loadLens(index);
+  return loadLens(index, { fit: model });
 }
 
 // The entries of the popup, in the order they are exported (the LENS_ID order)
 let exportRows = [];
 
+let fitVersion = null;   // of the current fit code
 function renderExport() {
-  exportRows = [...sessionFits.entries()].map(([key, entry]) => ({ key, config: entry.config, ...describeFit(entry) }));
+  exportRows = [...sessionFits.entries()].map(([key, entry]) => ({ key, config: entry.config, ...describeFit(entry, fitVersion) }));
   const keys = exportRows.map(r => r.key);
   $('expList').innerHTML = exportRows.map((r, i) => `<div class="catRow" data-i="${i}">` +
     `<input type="checkbox" id="exp${i}"${exportSkipped.has(keys[i]) ? '' : ' checked'}>` +
@@ -95,10 +109,68 @@ function updateExportCount() {
 
 function showExport(show) {
   $('expPopup').classList.toggle('show', show);
-  if (show) { $('expError').textContent = ''; renderExport(); }
+  if (show) {
+    $('expError').textContent = '';
+    renderExport();
+    if (!fitVersion) fitCodeVersion().then(v => { if (v) { fitVersion = v; renderExport(); } });
+  }
 }
 
-function runExport() {
+// ---- Import of an exported pack (packImport.js) --------------------------------------------
+// Its fits join the list (each replaces the fit of the same lens and size) and are ticked, the others are not, so that
+// exporting again gives the same pack. The controls get the settings of the pack, and its selected lens is loaded.
+async function importPack(file) {
+  const say = text => { $('expError').textContent = text; };
+  if (isBusy) { say('Wait for the current fit to finish before importing.'); return; }
+  $('expImport').disabled = true;
+  say(`Reading ${file.name}…`);
+  try {
+    const { fits, failed, settings, precision } = await readFlarePack(await file.arrayBuffer());
+    const problems = failed.map(f => `${f.name}: ${f.reason}`).join('; ');
+    if (!fits.length) throw new Error(problems || 'no lenses in it');
+    if (isBusy) throw new Error('a fit was started meanwhile');
+    addLenses(fits.map(f => f.config.lens));
+    const keys = fits.map(f => sessionFitKey(f.config)), replaced = keys.filter(k => sessionFits.has(k)).length;
+    [...sessionFits.keys()].forEach(k => exportSkipped.add(k));
+    fits.forEach(({ config, model, keep, xwave }, i) => {
+      sessionFits.delete(keys[i]);          // (to the end: the order of the list is that of LENS_ID)
+      sessionFits.set(keys[i], { config, model, keep, xwave });
+      exportSkipped.delete(keys[i]);
+    });
+    applyPackControls(settings, precision);
+    const current = fits.find(f => f.id === settings.lensId) || fits[0];
+    await loadCachedFit(current.config);
+    if (settings.irisOpen !== null) setControl('iris', settings.irisOpen * M.LENS[M.IRIS_IDX][3]);
+    showExport(true);
+    say(`Imported ${fits.length} lens${fits.length === 1 ? '' : 'es'} from ${file.name}` +
+      (replaced ? `, replacing ${replaced} fit${replaced === 1 ? '' : 's'} of the list` : '') + '. Load one to change it.' +
+      (problems ? ` Not imported: ${problems}` : ''));
+  } catch (e) {
+    console.error(e);
+    say(`Could not import ${file.name}: ${e.message}`);
+  }
+  $('expImport').disabled = false;
+}
+
+// Sets a slider or select; values it cannot have are ignored (select) or moved to the nearest one (slider)
+function setControl(id, value) {
+  const el = $(id);
+  if (value === null || !Number.isFinite(value) || (el.tagName === 'SELECT' && ![...el.options].some(o => +o.value === value))) return;
+  el.value = value;
+  if (el.type === 'range') updateLabel(id);
+}
+function applyPackControls({ controls, traced }, precision) {
+  Object.entries(controls).forEach(([id, value]) => setControl(id, value));
+  if (traced) $('method').value = 2;
+  else if (getVal('method') === 2) $('method').value = 3;
+  $('exportPrec').value = precision;
+  $('gres').onchange();
+}
+
+async function runExport() {
+  $('expGo').disabled = true;
+  fitVersion = fitVersion || await fitCodeVersion();
+  renderExport();
   const chosen = exportChosen();
   // the loaded lens is the one selected in the shader menu at first
   const current = chosen.findIndex(r => appliedFit && r.key === sessionFitKey(appliedFit));
@@ -115,6 +187,12 @@ function runExport() {
   }
 }
 
+$('expImport').onclick = () => $('expFile').click();
+$('expFile').onchange = e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (file) importPack(file);
+};
 $('exportFit').onclick = () => { if (M) showExport(true); };
 $('expClose').onclick = () => showExport(false);
 $('expPopup').onclick = e => { if (e.target === $('expPopup')) showExport(false); };

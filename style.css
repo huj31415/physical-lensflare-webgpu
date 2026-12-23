@@ -543,11 +543,16 @@ small {
   font: inherit
 }
 
+#expHead b {
+  flex: 1
+}
+
 #expError:empty {
   display: none
 }
 
 #expClose,
+#expImport,
 #expGo,
 .expLoad,
 .expRemove {
@@ -560,6 +565,7 @@ small {
 }
 
 #expGo:disabled,
+#expImport:disabled,
 .expLoad:disabled {
   opacity: .5;
   cursor: default

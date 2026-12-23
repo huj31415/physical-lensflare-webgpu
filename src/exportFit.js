@@ -38,6 +38,15 @@ function floatToHalf(x) {
   return sign | h;
 }
 
+const halfToFloat = (() => {
+  const t = new Float32Array(65536);
+  for (let h = 0; h < 65536; h++) {
+    const e = (h >> 10) & 31, m = h & 1023;
+    t[h] = (h & 0x8000 ? -1 : 1) * (e === 0 ? m * 2 ** -24 : e === 31 ? (m ? NaN : Infinity) : (1024 + m) * 2 ** (e - 25));
+  }
+  return h => t[h];
+})();
+
 // Builds the export of model M (the ghosts as currently kept, brightest first) for one
 // polynomial degree. Returns { bin, offsets, consts, manifest, width, height }.
 function buildFlareExport(M, degree, precision, name) {
@@ -52,7 +61,7 @@ function buildFlareExport(M, degree, precision, name) {
   // ---- sections (sizes in floats, all multiples of 4)
   const sections = [
     ['GHOSTS', nG * 4, 'per ghost: [brightness score, surface i, surface j, step count]'],
-    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid (0 = no; else the most grid triangles per channel up to the next zone), rMin, score, light angle (rad, ascending per ghost)]'],
+    ['ZONES', nGZ * 8, 'per ghost and zone: [u0, u1, v0, v1] pupil box (mm, zone frame), [valid (0 = no; else the most grid triangles per channel up to the next zone), rMin, score, light angle (rad, ascending per ghost)]. f16: rMin is replaced by a correction to add to the light angle'],
     ['FITS', nGZ * NC * fitTexels * 4, `per ghost, zone and channel (${chNames}): ${T} texels [sensor x, sensor y, aperture x, aperture y] (one per Chebyshev term), then ${tauTexels} texels of log(tau) terms followed by the log(tau) upper clamp`],
     ['MASKS', nGZ * MASK_N * MASK_N, `per ghost and zone: ${MASK_N} x ${MASK_N} grid (row-major, j = v) of max(rho, |sensor| / ROI); <= 1 inside the ghost`],
     ['SUNJ', nGZ * M.SUN_J_FLOATS, 'per ghost and zone, per channel: [d sensor / d theta (x, y), d sensor / d phi (x, y)] in mm per rad, zone frame'],
@@ -96,6 +105,14 @@ function buildFlareExport(M, degree, precision, name) {
       data[dst + T * 4 + T] = M.coefs[src + POLY_OUTPUTS * POLY_TERMS];  // log(tau) clamp
     }
   }
+  // f16 resolves the light angles to 0.03-0.06 degrees only, and the zones around the end of a ghost are 0.1 apart: the
+  // rounding error goes where rMin was (which no shader reads)
+  if (precision === 'f16') {
+    for (let z = 0; z < nGZ; z++) {
+      const a = offsets.ZONES + z * 8, angle = data[a + 7];
+      data[a + 5] = angle - halfToFloat(floatToHalf(angle));
+    }
+  }
   if (M.coatLUT) data.set(M.coatLUT, offsets.COATLUT);
   M.LENS.forEach((s, k) => {
     const n = c => (c < NC ? M.IOR[c][k] : 0);
@@ -116,7 +133,7 @@ function buildFlareExport(M, degree, precision, name) {
   }
 
   const consts = {
-    NUM_GHOSTS: nG, NUM_ZONES: nZ, MAX_ZONE_ANGLE: M.MAX_ZONE_ANGLE, ZONES_AUTO: !!M.zoneAuto, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
+    NUM_GHOSTS: nG, NUM_ZONES: nZ, MAX_ZONE_ANGLE: M.MAX_ZONE_ANGLE, BASE_ZONES: M.BASE_ZONES, ZONES_AUTO: !!M.zoneAuto, MASK_N, POLY_DEGREE: deg, POLY_TERMS: T,
     FIT_TEXELS: fitTexels, TAU_TEXELS: tauTexels, SUN_J_FLOATS: M.SUN_J_FLOATS, STEP_STRIDE: stepStride,
     NUM_CHANNELS: NC, GREEN_CHANNEL: M.GCH, COAT_LUT_VEC4: lutF / 4,
     NUM_SURFACES: M.NUM_SURFACES, IRIS_IDX: M.IRIS_IDX, IRIS_MAX_RADIUS: M.LENS[M.IRIS_IDX][3],
@@ -245,6 +262,15 @@ vec2 flareRot(vec2 v, float c, float s) {
 }
 
 // Ghost g: x = brightness score, y/z = the two reflecting surfaces, w = step count
+// Light angle of a zone (t: its second texel); in f16 its rounding error is stored next to it
+float flareZoneAngle(int t) {
+  vec4 z = flareTexel(t);
+#if FLARE_TEXTURE_F16 == 1
+  return z.w + z.y;
+#else
+  return z.w;
+#endif
+}
 vec4 flareGhost(int g) {
   return flareTexel((FLARE_OFS_GHOSTS >> 2) + g);
 }
@@ -265,11 +291,11 @@ FlareZone flareLookup(int ghost, vec3 L) {
   int zt = FLARE_OFS_ZONES >> 2;
   // every ghost has zones at light angles of its own, in ascending order
   int lo = ghost * FLARE_NUM_ZONES, hi = lo + FLARE_NUM_ZONES - 1;
-  float a0 = flareTexel(zt + lo * 2 + 1).w, a1 = flareTexel(zt + hi * 2 + 1).w;
+  float a0 = flareZoneAngle(zt + lo * 2 + 1), a1 = flareZoneAngle(zt + hi * 2 + 1);
   if (theta < a0 || theta >= a1) return z;
   while (hi - lo > 1) {
     int mid = (lo + hi) / 2;
-    float a = flareTexel(zt + mid * 2 + 1).w;
+    float a = flareZoneAngle(zt + mid * 2 + 1);
     if (a <= theta) { lo = mid; a0 = a; } else { hi = mid; a1 = a; }
   }
   float rxy = length(L.xy);

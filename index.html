@@ -175,8 +175,8 @@
   </div>
   <div id="expPopup">
     <div id="expCard">
-      <div id="expHead"><b>Export for shader pack</b><button id="expClose" title="Close (Esc)">&times;</button></div>
-      <small>Lenses fitted since the page was opened (one per lens and size; not kept after leaving). Tick those to include.</small>
+      <div id="expHead"><b>Export for shader pack</b><button id="expImport" title="Read the lenses and settings back out of an exported zip (or a shader pack zip that contains the flare files), to look at them, change them and export again">Import zip…</button><input type="file" id="expFile" accept=".zip" hidden><button id="expClose" title="Close (Esc)">&times;</button></div>
+      <small>Lenses fitted or imported since the page was opened (one per lens and size; not kept after leaving). Tick those to include.</small>
       <div id="expList"></div>
       <small id="expGlobal"></small>
       <small id="expError"></small>
@@ -214,6 +214,7 @@
   <script src="src/render.js"></script>
   <script src="src/exportFit.js"></script>
   <script src="src/exportRaster.js"></script>
+  <script src="src/packImport.js"></script>
   <script src="src/main.js"></script>
   <script src="src/lensView.js"></script>
   <script src="src/lensCatalog.js"></script>

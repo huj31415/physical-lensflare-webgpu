@@ -1055,12 +1055,12 @@ void ghostVisible(int g, float theta, float sensorR, float minScore, float waveS
   // the two zones around the light angle, as flareLookup()
   int lo = 0;
   int hi = FLARE_NUM_ZONES - 1;
-  if (theta < flareTexel(za).w || theta >= flareTexel(za + hi * 2).w) {
+  if (theta < flareZoneAngle(za) || theta >= flareZoneAngle(za + hi * 2)) {
     return;
   }
   while (hi - lo > 1) {
     int mid = (lo + hi) / 2;
-    if (flareTexel(za + mid * 2).w <= theta) {
+    if (flareZoneAngle(za + mid * 2) <= theta) {
       lo = mid;
     } else {
       hi = mid;
@@ -2327,7 +2327,7 @@ ${[
   ['lib/flare/settings.glsl', 'every setting, including LENS_ID'],
   ['lib/flare/flare_data.glsl', 'per-lens constants, texture layout and accessors (flareLookup, flarePoly, ...)'],
   ['lang/en_us.lang', 'names for the settings menu'],
-  ['lib/flare/flare_data.json', 'the same layout as JSON'],
+  ['lib/flare/flare_data.json', 'the same layout as JSON, with the lens prescriptions and fit settings. The game does not read it; the lab needs it to import the pack'],
   ['lib/flare/flare_raster.glsl', 'the rasterizer: every pass, selected by FLARE_PASS_*'],
   ['lib/flare/flare_upsample.glsl', 'flareUpsample(): reads the flare image at screen resolution'],
   ...flareStubs(variants).map(([file], i) => [file, `pass ${i + 1}: ${cfg.passes[i][0]}`]),
@@ -2522,7 +2522,8 @@ function flareLang(settings) {
 // ---- The pack ------------------------------------------------------------------------------
 const FLARE_MAX_TEX_HEIGHT = 16384;
 
-// lenses: [{ M, name, summary, xwave }] in LENS_ID order (xwave: its extra wavelengths are switched on at first). Everything for a shader pack, as [path, content] pairs (paths relative
+// lenses: [{ M, name, summary, xwave, fit }] in LENS_ID order (xwave: its extra wavelengths are switched on at first; fit:
+// { config, keep, total, version }, what packImport.js needs to read the pack back). Everything for a shader pack, as [path, content] pairs (paths relative
 // to shaders/)
 function buildFlarePack(lenses, degree, precision, settings) {
   settings = { waveMax: 3, waveGap: 1.5, ...settings };
@@ -2549,12 +2550,21 @@ function buildFlarePack(lenses, degree, precision, settings) {
   });
   const cfg = variants[0].cfg;
   const list = flareSettingList(lenses, settings, precision);
-  const json = { precision, lenses: data.map((l, id) => ({ id, ...l.manifest, texture: { file: l.texPath, ...l.manifest.texture } })) };
+  const json = {
+    precision,
+    settings: { degree, grid: settings.grid, sunMode: settings.sunMode, resDiv: settings.resDiv },
+    lenses: data.map((l, id) => {
+      const { fit, M } = lenses[id];
+      // rMin: what f16 textures have no room for
+      const rMin = precision === 'f16' ? { rMin: Array.from({ length: M.NUM_GHOSTS * M.NUM_ZONES }, (_, z) => +M.zones[z * 8 + 5].toPrecision(5)) } : {};
+      return { id, ...(fit ? { fit: { ...fit, ...rMin } } : {}), ...l.manifest, texture: { file: l.texPath, ...l.manifest.texture } };
+    }),
+  };
   const files = [
     ...data.map(l => [l.texPath, new Uint8Array(l.bin)]),
     ['lib/flare/settings.glsl', flareSettingsGlsl(cfg, list)],
     ['lib/flare/flare_data.glsl', flareGlsl(data, precision, data[0].width)],
-    ['lib/flare/flare_data.json', JSON.stringify(json, null, 2)],
+    ['lib/flare/flare_data.json', JSON.stringify(json, (k, v) => (k === 'rMin' ? v.join(' ') : v), 2)],
     ['lib/flare/flare_raster.glsl', flareRasterGlsl(variants)],
     ['lib/flare/flare_upsample.glsl', flareUpsampleGlsl(cfg)],
     ...flareStubs(variants),

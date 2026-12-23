@@ -264,13 +264,18 @@ function pendingChanges() {
   const now = fitConfig(), names = new Set();
   Object.keys(now).forEach(k => { if (now[k] !== appliedFit[k]) names.add(FIT_CHANGE_NAMES[k]); });
   if (needsRefit()) names.add('window size');
+  // a fit from an imported pack has only the ghosts and the polynomial degree that were exported
+  const pack = fullModel && fullModel.imported;
+  if (pack && getVal('keep') / 100 * pack.total > fullModel.ranking.length) names.add('ghosts that are not in the pack');
+  if (pack && getVal('deg') !== pack.degree) names.add('polynomial degree');
   return [...names];
 }
 function updateRefitButton() {
   const btn = $('refit'), names = pendingChanges();
-  btn.disabled = isBusy || !names.length;
+  const imported = !!(fullModel && fullModel.imported);
+  btn.disabled = isBusy || !(names.length || imported);
   btn.classList.toggle('pending', names.length > 0);
-  btn.textContent = names.length ? 'Refit to apply: ' + names.join(', ') : 'Refit (nothing to apply)';
+  btn.textContent = names.length ? 'Refit to apply: ' + names.join(', ') : imported ? 'Refit (replaces the imported fit)' : 'Refit (nothing to apply)';
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +379,7 @@ function configureSlidersForLens(model) {
 // Upload the brightest `keep` % of the fitted ghosts (brightest first, so isolate index 0 is the brightest)
 function applyGhostKeep() {
   if (!fullModel) return;
-  M = subsetGhosts(fullModel, getVal('keep') / 100);
+  M = keptGhosts(fullModel, getVal('keep'));
   uploadModel(M);
   const iso = $('iso');
   iso.max = Math.max(-1, M.NUM_GHOSTS - 1);
@@ -382,16 +387,6 @@ function applyGhostKeep() {
   updateLabel('iso');
   accFrames = 0;
   rebuildBindGroups();
-}
-
-// Coating of the fit: flat Fresnel factor, analytic single layer, or a multilayer stack (transfer matrix
-// method, baked into a table the GPU tracer reads; the CPU tracer of the fit reads the same table)
-function selectCoating(model) {
-  const sel = $('coat').value;
-  if (sel === 'flat') setModelCoating(model, 0);
-  else if (sel === 'single') setModelCoating(model, 1);
-  else if (sel === 'custom') setModelCoating(model, COAT_MULTI, { name: 'custom stack', layers: parseCoatingLayers($('coatCustom').value), tune: false });
-  else setModelCoating(model, COAT_MULTI, COAT_DESIGNS[sel]);
 }
 
 // Zone layout of the fit: automatic (follows the lens) or the user's maximum angle and zone count
@@ -423,7 +418,8 @@ function setFitProgress(frac, stage) {
 }
 const hideFitProgress = () => $('fitPopup').classList.remove('show');
 
-async function loadLens(index) {
+// fit: a fitted model for the configuration of the controls, to use as it is. refit: do not reuse an imported fit
+async function loadLens(index, { fit = null, refit = false } = {}) {
   isBusy = true;
   setFitControlsDisabled(true);
   updateRefitButton();
@@ -431,11 +427,12 @@ async function loadLens(index) {
     const label = lensLabel(pbrtDatStrings[index], index);
     const config = fitConfig(index), roi = fitRoiMm();
     // a fit of this visit (exportUI.js), else for the default configuration the stored one (fitCache.js)
-    const held = sessionFitLoad(config, roi);
+    let held = fit || sessionFitLoad(config, roi);
+    if (refit && held && held.imported) held = null;
     const cacheKey = !held && JSON.stringify(config) === DEFAULT_FIT_JSON ? DEFAULT_FIT_JSON : null;
     const cached = cacheKey ? await fitCacheLoad(cacheKey, roi) : null;
-    const model = held || buildLensModel(pbrtDatStrings[index], index, config.fov70 ? fovFocalLength(MC_FOV_DEG) : 0, config.ch5 ? 5 : 3, config.abbe);
-    if (!held) selectCoating(model);
+    const model = held || buildConfigModel(config, index);
+    if (!held) selectCoating(model, config);
     if (held || (cached && applyCachedFit(model, cached))) {
       model.fitCached = true;
     } else {
@@ -729,7 +726,7 @@ function renderFrame() {
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor), ${frame.grids} ghost images of one wavelength\n` + isoInfo +
       `Ghost buffer ${gw} x ${gh} (1/${gScale}), ${(frame.workgroups * 64 / Math.max(frame.grids, 1) / 1024).toFixed(0)}k samples per ghost and wavelength on average\n` +
-      `${fps} fps · ` + (M.fitCached ? `fit from cache (took ${(M.fitMs / 1000).toFixed(1)} s)` : `fit took ${(M.fitMs / 1000).toFixed(1)} s`) +
+      `${fps} fps · ` + (M.imported ? 'fit from an imported pack' : M.fitCached ? `fit from cache (took ${(M.fitMs / 1000).toFixed(1)} s)` : `fit took ${(M.fitMs / 1000).toFixed(1)} s`) +
       (accumulate ? ` · accumulated ${accFrames}` : '') + ($('info').dataset.b || '');
     lastFpsTime = now;
   }
@@ -795,7 +792,7 @@ $('refit').onclick = () => {
     try { parseCoatingLayers($('coatCustom').value); } catch (e) { $('info').dataset.b = '\nCustom coating not applied: ' + e.message; return; }
   }
   $('info').dataset.b = '';
-  loadLens(getVal('lensSel'));
+  loadLens(getVal('lensSel'), { refit: true });
 };
 
 // Adds lens texts (PBRT rows) to the Lens list; a lens that is already in it is not added twice. Returns the indices.
@@ -805,7 +802,7 @@ function addLenses(texts) {
     if (index < 0) {
       pbrtDatStrings.push(pbrt);
       index = pbrtDatStrings.length - 1;
-      $('lensSel').insertAdjacentHTML('beforeend', `<option value="${index}">${lensLabel(pbrt, index)}</option>`);
+      $('lensSel').insertAdjacentHTML('beforeend', `<option value="${index}">${catEsc(lensLabel(pbrt, index))}</option>`);
     }
     return index;
   });
