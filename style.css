@@ -116,6 +116,15 @@ canvas {
   background: var(--panel)
 }
 
+#ui #exclude {
+  margin: 0 0 8px
+}
+
+#ui #exclude:disabled {
+  opacity: .55;
+  cursor: default
+}
+
 #ui #refit:disabled {
   opacity: .55;
   cursor: default
@@ -534,6 +543,11 @@ small {
   margin: 0
 }
 
+#expCap {
+  width: 80px
+}
+
+#expCap,
 #exportPrec {
   background: var(--panel);
   color: var(--fg);
@@ -555,6 +569,7 @@ small {
 #expImport,
 #expGo,
 .expLoad,
+.expRestore,
 .expRemove {
   background: transparent;
   color: var(--fg);

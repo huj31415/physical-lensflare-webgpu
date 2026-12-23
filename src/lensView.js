@@ -113,7 +113,7 @@ function drawLensView(canvas, M, name) {
   const seq = ghostOn ? M.GHOST_STEPS[st.iso] : Array.from({ length: N }, (_, k) => k);
   const [gi, gj] = ghostOn ? M.ghosts[st.iso] : [-1, -1];
 
-  const sensorHalf = Math.hypot(SENSOR_WIDTH, SENSOR_WIDTH * 2 / 3) / 2;
+  const sensorHalf = Math.hypot(SENSOR_WIDTH, SENSOR_HEIGHT) / 2;
   const maxSemi = Math.max(...LENS.map(s => s[3]), sensorHalf);
   const zMin = -0.12 * Z_SENSOR, zMax = Z_SENSOR * 1.04;
   const xMax = maxSemi * 1.12;

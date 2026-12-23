@@ -19,6 +19,10 @@ const CHANNEL_SETS = {
 };
 const MAX_CHANNELS = 5;
 const SENSOR_WIDTH = 36;                       // mm
+// The image is as high as a full frame (24 mm), whatever its width: like the game, which fixes the vertical field of view
+const SENSOR_HEIGHT = 24;                      // mm
+// The widest image (width:height) that the fit and the exported buffers cover: a 21:9 ultrawide screen
+const EXPORT_ASPECT = 2.4;
 // Off-axis angle slices ("zones") of the light direction. Every model carries its own zone layout
 // (M.BASE_ZONES regular ones, M.D_THETA apart, up to M.MAX_ZONE_ANGLE; every ghost adds some of its own, see REFINE_* below;
 // M.NUM_ZONES is the storage per ghost): with automatic zones the fit runs on
@@ -101,7 +105,7 @@ const FIT_IRIS_MARGIN = 1.25;   // likewise for the (fully open) iris radius
 // Ghost brightness score (used for culling). Evaluated per ghost and zone from a
 // MASK_N x MASK_N grid of traces: flux per sensor area of every grid cell, then the
 // flux-weighted upper tail of that distribution = how bright the ghost's brighter parts get.
-const VIS_RADIUS_MM = 20;       // only the part within this distance of the optical axis counts
+const VIS_RADIUS_MM = 25;       // only the part within this distance of the optical axis counts
 const VIS_MIN_AREA_MM2 = 1e-3;  // ~1 pixel; bounds the density of near-singular caustic cells
 const SCORE_ENERGY_TAIL = 0.02; // score = flux density exceeded by the brightest 2% of the flux
 

@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const getVal = id => +$(id).value;
 
 const DEFAULT_LENS = 0;
-const MC_FOV_DEG = 70;            // Minecraft's default horizontal field of view
+const MC_FOV_DEG = 70;            // Minecraft's default vertical field of view
 const MAX_JITTER_PASSES = 16;
 const PARAM_BYTES = 144;          // 9 x vec4f
 const PARAM_STRIDE = 256;         // dynamic-offset alignment: one param block per Hullin pass
@@ -31,7 +31,7 @@ const SLIDERS = [
   ['iris', 'Iris radius (mm)', 1, 30, 0.25, 9],
   ['bround', 'Blade roundness (0 = straight blades, 1 = circle)', 0, 1, 0.02, 0],
   ['sun', 'Sun size', 0, 8, 0.1, 1],
-  ['expo', 'Exposure (log10)', 3, 8, 0.1, 5.5],
+  ['expo', 'Exposure (log10)', 3, 8, 0.05, 5.85],
   ['keep', 'Keep brightest ghosts (%)', 1, 100, 1, 50],
   ['vis', 'Hide ghosts dimmer than (display level /255)', 0, 8, 0.05, 0.5],
   ['wgap', 'Colour gap before a subdividing wavelengths (sun widths)', 0.25, 10, 0.25, 1.5],
@@ -44,7 +44,8 @@ const SLIDERS = [
 
 $('sl').innerHTML = SLIDERS.map(([id, label, min, max, step, val]) =>
   `<label><span>${label}<b id="v_${id}">${val}</b></span>` +
-  `<input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"></label>`
+  `<input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"></label>` +
+  (id === 'iso' ? '<button id="exclude" title="Leaves this ghost out of the exported pack (it stays visible here). Every lens fitted in this visit has its own list; the export popup can clear it" disabled>Exclude isolated ghost from export</button>' : '')
 ).join('');
 
 function updateLabel(id) {
@@ -188,10 +189,9 @@ function rebuildBindGroups() {
 // Half diagonal of the displayed image on the sensor (mm)
 const sensorRadiusMm = () => Math.hypot(width, height) / (2 * pixelScale);
 
-// The exported fit is made for a 16:10 image (width:height), whatever the window shape, so the fit region
-// covers at least that half diagonal. Wider images are covered too; taller ones need a refit.
-const EXPORT_ASPECT = 16 / 10;
-const EXPORT_RADIUS_MM = Math.hypot(1, 1 / EXPORT_ASPECT) * SENSOR_WIDTH / 2;
+// The exported fit is made for an image of EXPORT_ASPECT (optics.js), whatever the window shape, so the fit region
+// covers at least that half diagonal. Narrower images are covered too; wider ones need a refit.
+const EXPORT_RADIUS_MM = Math.hypot(1, EXPORT_ASPECT) * SENSOR_HEIGHT / 2;
 const fitRadiusMm = () => Math.max(sensorRadiusMm(), EXPORT_RADIUS_MM);
 
 function resize() {
@@ -200,7 +200,7 @@ function resize() {
   height = Math.max(2, Math.round(width * innerHeight / innerWidth));
   canvas.width = width;
   canvas.height = height;
-  pixelScale = width / SENSOR_WIDTH;
+  pixelScale = height / SENSOR_HEIGHT;
 
   allocGhostBuffers();
   // Gather rasterizer tiles: counts + fill cursors, and the prefix-summed offsets
@@ -212,7 +212,7 @@ function resize() {
 
   accFrames = 0;
   rebuildBindGroups();
-  updateRefitButton();   // a taller window than the one the fit was made for needs a refit
+  updateRefitButton();   // a wider window than the one the fit was made for needs a refit
 }
 
 // The flare is accumulated in a buffer of 1/gScale of the image resolution; the display reconstructs it
@@ -385,6 +385,7 @@ function applyGhostKeep() {
   iso.max = Math.max(-1, M.NUM_GHOSTS - 1);
   if (+iso.value > +iso.max) iso.value = iso.max;
   updateLabel('iso');
+  updateExcludeButton();
   accFrames = 0;
   rebuildBindGroups();
 }
@@ -721,7 +722,7 @@ function renderFrame() {
       ? `Isolated: surfaces [${M.ghosts[iso]}], brightness ${(100 * M.ghostScore[iso] / M.ghostScore[0]).toPrecision(2)}% of the brightest\n` : '';
     $('info').textContent =
       `Sun angle off axis ${sunAngleDeg.toFixed(1)}° (ghosts fitted up to ${(M.MAX_ZONE_ANGLE * 180 / Math.PI).toFixed(1)}°, ${M.BASE_ZONES} zones + extra ones where a ghost changes fast)\n` +
-      `Focal length ${M.FOCAL_LENGTH.toFixed(1)} mm (${(2 * Math.atan(SENSOR_WIDTH / 2 / M.FOCAL_LENGTH) * 180 / Math.PI).toFixed(0)}° across the image)\n` +
+      `Focal length ${M.FOCAL_LENGTH.toFixed(1)} mm (${(2 * Math.atan(SENSOR_HEIGHT / 2 / M.FOCAL_LENGTH) * 180 / Math.PI).toFixed(0)}° vertical field of view)\n` +
       `Coating: ${M.coatMode === 2 ? M.coatName + ' (transfer matrix)' : M.coatMode === 1 ? 'single layer' : 'flat factor'}\n` +
       `Simulated ghost paths ${frame.count} of ${M.NUM_GHOSTS} kept ` +
       `(${M.FIT_GHOSTS} of ${M.TOTAL_GHOSTS} can reach the sensor), ${frame.grids} ghost images of one wavelength\n` + isoInfo +

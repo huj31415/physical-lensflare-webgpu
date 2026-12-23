@@ -17,8 +17,11 @@ function selectCoating(model, { coat, coatCustom }) {
   else if (coat === 'custom') setModelCoating(model, COAT_MULTI, { name: 'custom stack', layers: parseCoatingLayers(coatCustom), tune: false });
   else setModelCoating(model, COAT_MULTI, COAT_DESIGNS[coat]);
 }
-const buildConfigModel = (config, index) =>
-  buildLensModel(config.lens, index, config.fov70 ? fovFocalLength(MC_FOV_DEG) : 0, config.ch5 ? 5 : 3, config.abbe);
+const buildConfigModel = (config, index, focal = fovFocalLength(MC_FOV_DEG)) =>
+  buildLensModel(config.lens, index, config.fov70 ? focal : 0, config.ch5 ? 5 : 3, config.abbe);
+// Focal lengths a scaled lens of a pack can have: the current one, and that of packs from when the 70 degrees were taken
+// across the sensor width
+const packFocals = () => [fovFocalLength(MC_FOV_DEG), SENSOR_WIDTH / 2 / Math.tan(MC_FOV_DEG * Math.PI / 360)];
 
 // ---- Zip reader (stored and deflated files) ------------------------------------------------
 // Returns { names, read(name) -> Promise<Uint8Array> }
@@ -113,8 +116,10 @@ function guessConfig(l, lens, tolerance) {
       for (const abbe of [true, false]) {
         const config = { lens: text, fov70, ch5: c.NUM_CHANNELS === 5, abbe, coat, coatCustom, zauto: !!c.ZONES_AUTO, zmax: 0, zcount: 0 };
         let e = Infinity;
-        try { e = lensMismatch(buildConfigModel(config, 0), lens); } catch { /* a lens that cannot be loaded */ }
-        if (e < error) { best = config; error = e; }
+        for (const focal of fov70 ? packFocals() : [0]) {
+          try { e = lensMismatch(buildConfigModel(config, 0, focal), lens); } catch { /* a lens that cannot be loaded */ }
+          if (e < error) { best = config; error = e; }
+        }
       }
     }
   }
@@ -138,7 +143,11 @@ function importLens(l, all, base, precision) {
   if (!(nG >= 1 && NZ >= 2)) throw new Error('no ghosts');
   const lens = section('LENS', c.NUM_SURFACES * 12), tolerance = precision === 'f16' ? 6e-4 : 1e-5;
   const config = l.fit ? checkedConfig(l.fit.config) : guessConfig(l, lens, tolerance);
-  const M = buildConfigModel(config, 0);
+  let M = null;
+  for (const focal of packFocals()) {
+    M = buildConfigModel(config, 0, focal);
+    if (lensMismatch(M, lens) <= tolerance) break;
+  }
   if (M.NCH !== NC || lensMismatch(M, lens) > tolerance) throw new Error('the lens prescription does not belong to the fitted data');
   selectCoating(M, config);
 
@@ -191,7 +200,8 @@ function importLens(l, all, base, precision) {
   const total = Math.max(nG, (l.fit && l.fit.total) | 0);
   M.imported = { degree: deg, precision, total, version: (l.fit && l.fit.version) || null };
   const keep = l.fit ? Math.min(100, Math.max(1, +l.fit.keep || 100)) : 100;
-  return { config, model: M, keep };
+  const excluded = l.fit && Array.isArray(l.fit.excluded) ? l.fit.excluded.filter(k => at.has(k)) : [];
+  return { config, model: M, keep, excluded };
 }
 
 // ---- The pack ------------------------------------------------------------------------------
@@ -217,7 +227,7 @@ function packSettings(glsl, readme, json) {
 }
 
 // buffer: a zip exported here, or a whole shader pack that contains the flare files.
-// Returns { fits: [{ id, config, model, keep, xwave }], failed: [{ name, reason }], settings, precision }
+// Returns { fits: [{ id, config, model, keep, excluded, xwave }], failed: [{ name, reason }], settings, precision }
 async function readFlarePack(buffer) {
   const zip = openZip(buffer);
   const jsonName = zip.names.find(n => /(^|\/)lib\/flare\/flare_data\.json$/.test(n)) || zip.names.find(n => /(^|\/)flare_data\.json$/.test(n));

@@ -138,7 +138,7 @@ function buildFlareExport(M, degree, precision, name) {
     NUM_CHANNELS: NC, GREEN_CHANNEL: M.GCH, COAT_LUT_VEC4: lutF / 4,
     NUM_SURFACES: M.NUM_SURFACES, IRIS_IDX: M.IRIS_IDX, IRIS_MAX_RADIUS: M.LENS[M.IRIS_IDX][3],
     PUPIL_RADIUS: M.PUPIL_RADIUS, Z_SENSOR: M.Z_SENSOR, FOCAL_LENGTH: M.FOCAL_LENGTH,
-    SENSOR_WIDTH, ROI: M.roi, SUN_ANGULAR_RADIUS: typeof SUN_ANGULAR_RADIUS !== 'undefined' ? SUN_ANGULAR_RADIUS : 0.0047,
+    SENSOR_WIDTH, SENSOR_HEIGHT, ROI: M.roi, SUN_ANGULAR_RADIUS: typeof SUN_ANGULAR_RADIUS !== 'undefined' ? SUN_ANGULAR_RADIUS : 0.0047,
     WAVELENGTHS_NM: M.CH.wl, CHANNEL_RGB: M.CH.rgb,
     COAT_MODE: M.coatMode | 0, COAT_LUT_N,
   };
@@ -214,7 +214,7 @@ ${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}\n//     ${l.texPath}, ${w
 //
 // Conventions (same as the lab):
 //  * Lens space: x right, y up on the sensor are mirrored (an image point at sensor (sx, sy)
-//    mm lands at pixel (W/2 - sx*K, H/2 + sy*K), y down, K = imageWidth / FLARE_SENSOR_WIDTH).
+//    mm lands at pixel (W/2 - sx*K, H/2 + sy*K), y down, K = imageHeight / FLARE_SENSOR_HEIGHT).
 //  * Light direction in lens space: L = (-dot(sun, right), -dot(sun, up), dot(sun, forward))
 //    for a world-space unit vector 'sun' towards the sun and the camera basis.
 //  * A ghost sample: pick a pupil point q in [0,1]^2 of the zone's pupil box (flareLookup),
@@ -236,6 +236,7 @@ ${lenses.map((l, id) => `//   LENS_ID ${id}: ${l.name}\n//     ${l.texPath}, ${w
 #define FLARE_POLY_TERMS ${c.POLY_TERMS}
 #define FLARE_FIT_TEXELS ${c.FIT_TEXELS}
 #define FLARE_SENSOR_WIDTH ${glslFloat(c.SENSOR_WIDTH)}
+#define FLARE_SENSOR_HEIGHT ${glslFloat(c.SENSOR_HEIGHT)}
 #define FLARE_SUN_ANGULAR_RADIUS ${glslFloat(c.SUN_ANGULAR_RADIUS)}
 #define FLARE_COAT_LUT_N ${c.COAT_LUT_N}
 

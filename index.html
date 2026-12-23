@@ -32,8 +32,8 @@
       <button id="lensView" title="Side view of the loaded lens with the path of the light; follows the sun, iris and isolate ghost sliders">Show lens plot</button>
       <div class="row">
         <label
-          title="Scale the lens to the focal length that gives a 70 degree horizontal field of view over the 36 mm sensor width (25.7 mm) for games. Needs a refit (button below the Lens list)"><input
-            type="checkbox" id="fov70" checked> Scale lens to 70° FOV (25.7 mm)</label>
+          title="Scale the lens to the focal length that gives a 70 degree vertical field of view over the 24 mm sensor height (17.1 mm), Minecraft's default. Needs a refit (button below the Lens list)"><input
+            type="checkbox" id="fov70" checked> Scale lens to 70° vertical FOV (17.1 mm)</label>
       </div>
       <div class="row">
         <label
@@ -181,6 +181,7 @@
       <small id="expGlobal"></small>
       <small id="expError"></small>
       <div id="expFoot"><span id="expCount"></span>
+        <label title="Most ghosts to export for each lens: the dimmest ones beyond it are left out. Lenses with fewer keep what they have. Empty: no limit. Does not change what is shown here">Max ghosts per lens <input type="number" id="expCap" min="1" step="1" placeholder="no limit"></label>
         <label title="Precision of the data texture. f16 is half the size; traced grid vertices need f32">Texture <select id="exportPrec">
             <option value="f32" selected>f32</option>
             <option value="f16">f16</option>

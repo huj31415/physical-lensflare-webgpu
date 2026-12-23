@@ -58,8 +58,8 @@ function fxToPBRT(text, fallbackTitle = 'uploaded lens') {
   return [header, '# radius thickness N aperture [Abbe number]', ...lines].join('\n') + '\n';
 }
 
-// Focal length of a lens that sees `fovDeg` across the sensor width (a full-frame 70 degrees: 25.7 mm)
-const fovFocalLength = fovDeg => SENSOR_WIDTH / 2 / Math.tan(fovDeg * Math.PI / 360);
+// Focal length of a lens that sees `fovDeg` across the sensor height (a full-frame 70 degrees: 17.1 mm)
+const fovFocalLength = fovDeg => SENSOR_HEIGHT / 2 / Math.tan(fovDeg * Math.PI / 360);
 
 // targetFocal > 0 scales the whole lens (radii, thicknesses, apertures) to that focal length; the optics are
 // the same, so ghosts keep their shapes and the f-number, only the field of view changes

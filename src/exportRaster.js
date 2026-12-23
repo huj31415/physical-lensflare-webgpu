@@ -29,7 +29,7 @@ const FLARE_TRI_VEC4 = 10;          // vec4 per primitive record (TRI_VEC4 of th
 // The view the buffers are sized for: Minecraft's widest field of view setting (vertical, degrees) at 1080p. A wide view and
 // a small screen make the ghosts brighter, so more of them pass the brightness cutoff. (Sizing for 70 degrees saves up to a
 // third, but at 90 the faint ghosts that then have to be skipped add up to 15 display levels.)
-const FLARE_SIZE_VIEW = { width: 1920, height: 1080, fov: 110 };
+const FLARE_SIZE_VIEW = { width: Math.round(1080 * EXPORT_ASPECT), height: 1080, fov: 110 };
 
 const flareSunMode = s => (s.sunScale > 0 ? s.sunMode | 0 : 0);
 
@@ -243,6 +243,7 @@ const uint FLARE_NONE = 0xFFFFFFFFu;
 const uint TRI_VEC4 = ${FLARE_TRI_VEC4}u;
 const uint VERT_VEC4 = ${VERT_VEC4}u;
 const float SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (smaller: more triangles blurred as a whole)
+const float MAX_SMOOTH_SHIFT = 1.5; // the smooth density changes the energy of a triangle by this factor at most, see buildTri
 const float MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 // Splat a cell / pyramid node when its radius is at most this x its blur radius. Larger is a little faster, but moves
 // light by up to that radius: at 1 the bright rim of a ghost breaks up into coloured beads that turn with the sun
@@ -626,64 +627,40 @@ bool triBoundary(uint base, uint vps, uint N, uint ci, uint cj, uint tri) {
 }
 #endif
 
-// Smooth density. The grid gives every triangle the same pupil area, so the image density is
-// constant per triangle and steps from triangle to triangle (a visible grid where it changes fast).
-// Instead the triangle carries a linear density with the same integral: the plane through the
-// densities of its three edge neighbours supplies the slope, the triangle's own density the mean.
-// It is applied as a factor on the corner values of tau (which the pixels already interpolate),
-// renormalised so the energy is unchanged. A missing, folded-over (the caustic) or sliver
-// neighbour leaves the triangle flat.
-vec3 smoothTau(uint base, uint vps, uint N, uint ci, uint cj, uint tri, vec2 q[3], float area, vec3 tau) {
-  int i = int(ci);
-  int j = int(cj);
-  ivec2 nbOpp[3];
-  if (tri == 0u) {
-    nbOpp = ivec2[3](ivec2(i + 2, j + 1), ivec2(i, j + 1), ivec2(i, j - 1));
-  } else {
-    nbOpp = ivec2[3](ivec2(i + 1, j + 2), ivec2(i - 1, j), ivec2(i + 1, j));
-  }
+// Smooth density. The grid gives every triangle the same pupil area, so the image density is constant per triangle (its
+// pupil area / its image area) and steps from triangle to triangle: a visible grid wherever it changes quickly. Instead
+// every vertex gets a density, the pupil area of the triangles around it / their image area, and the triangles interpolate
+// that: no steps at any edge, and the energy of the whole grid stays exactly the same. (A slope per triangle, from its
+// neighbours, left dark notches along the bright rims where a ghost folds over.)
+// vertexDensity: per unit of a triangle's pupil area; the pyramid pass stores it in the spare z of a vertex's fifth record.
+float vertexDensity(uint base, uint vps, uint N, int i, int j) {
+  const ivec2 ring[6] = ivec2[6](ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 0), ivec2(-1, -1), ivec2(0, -1));
   int Ni = int(N);
-  vec2 cT = (q[0] + q[1] + q[2]) / 3.0;
-  float dT = 1.0 / area;
-  vec2 xs[3];
-  float ys[3];
-  for (uint k = 0u; k < 3u; k++) {
-    ivec2 nv = nbOpp[k];
-    if (nv.x < 0 || nv.y < 0 || nv.x > Ni || nv.y > Ni) {
-      return tau;
+  vec2 q = toPixel(verts[(base + uint(j) * vps + uint(i)) * VERT_VEC4].xy);
+  vec3 first = vec3(0.0);   // edge to the neighbour, 1 if that was traced
+  vec3 last = vec3(0.0);
+  float count = 0.0;
+  float area = 0.0;
+  for (int k = 0; k < 7; k++) {
+    vec3 cur = first;
+    if (k < 6) {
+      ivec2 n = ivec2(i, j) + ring[k];
+      cur = vec3(0.0);
+      if (n.x >= 0 && n.y >= 0 && n.x <= Ni && n.y <= Ni) {
+        uint o = (base + uint(n.y) * vps + uint(n.x)) * VERT_VEC4;
+        cur = vec3(toPixel(verts[o].xy) - q, verts[o + 1u].z > 0.5 ? 1.0 : 0.0);
+      }
+      if (k == 0) {
+        first = cur;
+      }
     }
-    uint vo = (base + uint(nv.y) * vps + uint(nv.x)) * VERT_VEC4;
-    if (verts[vo + 1u].z <= 0.5) {
-      return tau;
+    if (k > 0 && last.z * cur.z > 0.5) {
+      count += 1.0;
+      area += 0.5 * abs(last.x * cur.y - last.y * cur.x);
     }
-    vec2 ea = q[(k + 1u) % 3u];
-    vec2 eb = q[(k + 2u) % 3u];
-    vec2 qn = toPixel(verts[vo].xy);
-    vec2 e = eb - ea;
-    float sOwn = e.x * (q[k].y - ea.y) - e.y * (q[k].x - ea.x);
-    float sNb = e.x * (qn.y - ea.y) - e.y * (qn.x - ea.x);
-    if (sOwn * sNb >= 0.0 || abs(sNb) < 2.0) {
-      return tau;
-    }
-    xs[k] = (ea + eb + qn) / 3.0 - cT;
-    ys[k] = 2.0 / abs(sNb) - dT;   // 1 / neighbour area, relative to this triangle's
+    last = cur;
   }
-  vec2 d1 = xs[1] - xs[0];
-  vec2 d2 = xs[2] - xs[0];
-  float det = d1.x * d2.y - d1.y * d2.x;
-  if (abs(det) < 1.0e-3 * area) {
-    return tau;
-  }
-  float y1 = ys[1] - ys[0];
-  float y2 = ys[2] - ys[0];
-  vec2 g = vec2(y1 * d2.y - y2 * d1.y, d1.x * y2 - d2.x * y1) / det;
-  vec3 sh = clamp(vec3(1.0) + area * vec3(dot(g, q[0] - cT), dot(g, q[1] - cT), dot(g, q[2] - cT)), vec3(0.25), vec3(3.0));
-  vec3 wt = tau * sh;
-  float m1 = wt.x + wt.y + wt.z;
-  if (m1 <= 1.0e-12) {
-    return tau;
-  }
-  return wt * ((tau.x + tau.y + tau.z) / m1);
+  return count / max(area, 1.0e-6);
 }
 
 // triId -> (image, cell, triangle)
@@ -756,8 +733,24 @@ Tri buildTri(uint triId) {
   vec2 q2 = toPixel(a2.xy);
   float det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
   float triArea = abs(det) * 0.5;
-  if (triArea >= 1.0) {
-    tauV = smoothTau(base, vertsPerSide, gridN, ci, cj, triIdx, vec2[3](q0, q1, q2), triArea, tauV);
+  // transmittance x smooth density, relative to the density of the triangle itself
+#if FLARE_SUN_MODE > 0
+  tauV *= triArea * vec3(verts[va + 4u].z, verts[vb + 4u].z, verts[vc + 4u].z);
+#else
+  {
+    int i = int(ci);
+    int j = int(cj);
+    float dMid = vertexDensity(base, vertsPerSide, gridN, i + 1, j + 1);
+    float dSide = triIdx == 1u ? vertexDensity(base, vertsPerSide, gridN, i, j + 1) : vertexDensity(base, vertsPerSide, gridN, i + 1, j);
+    tauV *= triArea * vec3(vertexDensity(base, vertsPerSide, gridN, i, j), triIdx == 1u ? vec2(dMid, dSide) : vec2(dSide, dMid));
+  }
+#endif
+  // Where the ghost focuses (tiny triangles next to huge ones) that would carry the light of the focus away into the
+  // large triangles: the energy of a triangle may change by this factor at most
+  {
+    float e0 = b0.y + b1.y + b2.y;
+    float e = tauV.x + tauV.y + tauV.z;
+    tauV *= clamp(e, e0 / MAX_SMOOTH_SHIFT, e0 * MAX_SMOOTH_SHIFT) / max(e, 1.0e-20);
   }
   // A sliver (the mesh folds over along the ghost's caustic: the triangles there are long and have no area, down
   // to exactly none) holds its energy in almost no area. Its density E / area then is huge and the planes divided
@@ -1511,6 +1504,9 @@ void main() {
       uint code = 1u + (triBoundary(base, vps, N, ci, cj, 0u) ? 2u : 0u) + (triBoundary(base, vps, N, ci, cj, 1u) ? 4u : 0u);
       verts[(base + cj * vps + ci) * VERT_VEC4 + 4u].w = float(code);
     }
+  }
+  for (uint k = li; k < vps * vps; k += 256u) {
+    verts[(base + k) * VERT_VEC4 + 4u].z = vertexDensity(base, vps, N, int(k % vps), int(k / vps));
   }
 }
 #endif

@@ -754,6 +754,7 @@ const TRI_VEC4 = 10u;
 const SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (a smaller value blurs more
                            // triangles as a whole: with the shared edges of the rest left sharp, 1.0 showed streaks where the blur is
                            // about as large as the cells)
+const MAX_SMOOTH_SHIFT = 1.5; // the smooth density changes the energy of a triangle by this factor at most, see buildTri
 const MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 // Splat a cell / pyramid node when its radius is at most this x its blur radius. Larger is a little faster, but moves
 // light by up to that radius: at 1 the bright rim of a ghost breaks up into coloured beads that turn with the sun
@@ -1113,65 +1114,40 @@ fn triInfo(gs: u32, base: u32, vps: u32, N: u32, ci: u32, cj: u32, tri: u32) -> 
   return info;
 }
 
-// Smooth density. The grid gives every triangle the same pupil area, so the image density is
-// constant per triangle (its pupil area / its image area) and steps from triangle to triangle:
-// a visible grid wherever the density changes quickly (bright ghosts at high exposure). Instead the
-// triangle carries a linear density with the same integral: the plane through the densities of its
-// three edge neighbours supplies the slope, the triangle's own density the mean. The linear density
-// is applied as a factor on the corner values of tau (which the pixels already interpolate), then
-// renormalised so the triangle's energy is unchanged. A neighbour that is missing, folded
-// over (the caustic) or a sliver leaves the triangle flat.
-fn smoothTau(base: u32, vps: u32, N: u32, ci: u32, cj: u32, tri: u32, q: array<vec2f, 3>, area: f32, tau: vec3f) -> vec3f {
-  let i = i32(ci);
-  let j = i32(cj);
-  var nbOpp: array<vec2i, 3>;
-  if (tri == 0u) {
-    nbOpp = array<vec2i, 3>(vec2i(i + 2, j + 1), vec2i(i, j + 1), vec2i(i, j - 1));
-  } else {
-    nbOpp = array<vec2i, 3>(vec2i(i + 1, j + 2), vec2i(i - 1, j), vec2i(i + 1, j));
-  }
+// Smooth density. The grid gives every triangle the same pupil area, so the image density is constant per triangle (its
+// pupil area / its image area) and steps from triangle to triangle: a visible grid wherever it changes quickly. Instead
+// every vertex gets a density, the pupil area of the triangles around it / their image area, and the triangles interpolate
+// that: no steps at any edge, and the energy of the whole grid stays exactly the same. (A slope per triangle, from its
+// neighbours, left dark notches along the bright rims where a ghost folds over.)
+// vertexDensity: per unit of a triangle's pupil area; the pyramid pass stores it in the spare z of a vertex's fifth record.
+fn vertexDensity(base: u32, vps: u32, N: u32, i: i32, j: i32) -> f32 {
+  let ring = array<vec2i, 6>(vec2i(1, 0), vec2i(1, 1), vec2i(0, 1), vec2i(-1, 0), vec2i(-1, -1), vec2i(0, -1));
   let Ni = i32(N);
-  let cT = (q[0] + q[1] + q[2]) / 3.0;
-  let dT = 1.0 / area;
-  var xs: array<vec2f, 3>;
-  var ys: array<f32, 3>;
-  for (var k = 0u; k < 3u; k++) {
-    let nv = nbOpp[k];
-    if (nv.x < 0 || nv.y < 0 || nv.x > Ni || nv.y > Ni) {
-      return tau;
+  let q = toPixel(verts[(base + u32(j) * vps + u32(i)) * VERT_VEC4].xy);
+  var first = vec3f(0.0);   // edge to the neighbour, 1 if that was traced
+  var last = vec3f(0.0);
+  var count = 0.0;
+  var area = 0.0;
+  for (var k = 0u; k < 7u; k++) {
+    var cur = first;
+    if (k < 6u) {
+      let n = vec2i(i, j) + ring[k];
+      cur = vec3f(0.0);
+      if (n.x >= 0 && n.y >= 0 && n.x <= Ni && n.y <= Ni) {
+        let o = (base + u32(n.y) * vps + u32(n.x)) * VERT_VEC4;
+        cur = vec3f(toPixel(verts[o].xy) - q, select(0.0, 1.0, verts[o + 1u].z > 0.5));
+      }
+      if (k == 0u) {
+        first = cur;
+      }
     }
-    let vo = (base + u32(nv.y) * vps + u32(nv.x)) * VERT_VEC4;
-    if (verts[vo + 1u].z <= 0.5) {
-      return tau;
+    if (k > 0u && last.z * cur.z > 0.5) {
+      count += 1.0;
+      area += 0.5 * abs(last.x * cur.y - last.y * cur.x);
     }
-    let ea = q[(k + 1u) % 3u];
-    let eb = q[(k + 2u) % 3u];
-    let qn = toPixel(verts[vo].xy);
-    let e = eb - ea;
-    let sOwn = e.x * (q[k].y - ea.y) - e.y * (q[k].x - ea.x);
-    let sNb = e.x * (qn.y - ea.y) - e.y * (qn.x - ea.x);
-    if (sOwn * sNb >= 0.0 || abs(sNb) < 2.0) {
-      return tau;
-    }
-    xs[k] = (ea + eb + qn) / 3.0 - cT;
-    ys[k] = 2.0 / abs(sNb) - dT;   // 1 / neighbour area, relative to this triangle's
+    last = cur;
   }
-  let d1 = xs[1] - xs[0];
-  let d2 = xs[2] - xs[0];
-  let det = d1.x * d2.y - d1.y * d2.x;
-  if (abs(det) < 1.0e-3 * area) {
-    return tau;
-  }
-  let y1 = ys[1] - ys[0];
-  let y2 = ys[2] - ys[0];
-  let g = vec2f(y1 * d2.y - y2 * d1.y, d1.x * y2 - d2.x * y1) / det;
-  let sh = clamp(vec3f(1.0) + area * vec3f(dot(g, q[0] - cT), dot(g, q[1] - cT), dot(g, q[2] - cT)), vec3f(0.25), vec3f(3.0));
-  let wt = tau * sh;
-  let m1 = wt.x + wt.y + wt.z;
-  if (m1 <= 1.0e-12) {
-    return tau;
-  }
-  return wt * ((tau.x + tau.y + tau.z) / m1);
+  return count / max(area, 1.0e-6);
 }
 
 // triId -> (entry of the ghost list, cell, triangle); same numbering as the hardware path
@@ -1254,8 +1230,23 @@ fn buildTri(triId: u32) -> Tri {
   var q2 = toPixel(a2.xy);
   var det = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);
   var triArea = abs(det) * 0.5;
-  if (triArea >= 1.0) {
-    tauV = smoothTau(base, vertsPerSide, gridN, ci, cj, triIdx, array<vec2f, 3>(q0, q1, q2), triArea, tauV);
+  // transmittance x smooth density, relative to the density of the triangle itself
+  if (P.g.z > 0.5) {
+    tauV *= triArea * vec3f(verts[va + 4u].z, verts[vb + 4u].z, verts[vc + 4u].z);
+  } else {
+    let i = i32(ci);
+    let j = i32(cj);
+    let third = select(vec2i(i + 1, j), vec2i(i, j + 1), triIdx == 1u);
+    let dMid = vertexDensity(base, vertsPerSide, gridN, i + 1, j + 1);
+    let dSide = vertexDensity(base, vertsPerSide, gridN, third.x, third.y);
+    tauV *= triArea * vec3f(vertexDensity(base, vertsPerSide, gridN, i, j), select(dSide, dMid, triIdx == 1u), select(dMid, dSide, triIdx == 1u));
+  }
+  // Where the ghost focuses (tiny triangles next to huge ones) that would carry the light of the focus away into the
+  // large triangles: the energy of a triangle may change by this factor at most
+  {
+    let e0 = b0.y + b1.y + b2.y;
+    let e = tauV.x + tauV.y + tauV.z;
+    tauV *= clamp(e, e0 / MAX_SMOOTH_SHIFT, e0 * MAX_SMOOTH_SHIFT) / max(e, 1.0e-20);
   }
   // A sliver (the mesh folds over along the ghost's caustic: the triangles there are long and have no area, down
   // to exactly none) holds its energy in almost no area. Its density E / area then is huge and the planes divided
@@ -1501,6 +1492,9 @@ fn pyramid(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u
     let ci = cell % N;
     let cj = cell / N;
     verts[(base + cj * vps + ci) * VERT_VEC4 + 4u].w = select(0.0, 1.0, cellIsTriangles(gs, base, vps, N, ci, cj));
+  }
+  for (var k = li; k < vps * vps; k += 256u) {
+    verts[(base + k) * VERT_VEC4 + 4u].z = vertexDensity(base, vps, N, i32(k % vps), i32(k / vps));
   }
 }
 
