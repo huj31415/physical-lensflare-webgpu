@@ -755,6 +755,8 @@ const SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past 
                            // triangles as a whole: with the shared edges of the rest left sharp, 1.0 showed streaks where the blur is
                            // about as large as the cells)
 const MAX_SMOOTH_SHIFT = 1.5; // the smooth density changes the energy of a triangle by this factor at most, see buildTri
+const LATTICE_MAX_PEAK = 0.004;   // brightest blurred triangle (display scale) that the gather pass evaluates on a lattice
+const DISPLAY_PER_FIXED = ${12 / 4.0e9};   // fixed-point value (P.g.w) -> display, see FIXED_POINT_WHITE in main.js
 const MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 // Splat a cell / pyramid node when its radius is at most this x its blur radius. Larger is a little faster, but moves
 // light by up to that radius: at 1 the bright rim of a ghost breaks up into coloured beads that turn with the sun
@@ -1441,7 +1443,11 @@ fn buildTri(triId: u32) -> Tri {
         hi = max(v0, max(v1, v2));
       }
       // boundary triangles have no sharp edge: smooth at the scale of the blur's minor axis
-      t.r[6] = vec4f(m, select(0.0, minAxis(vec4f(c1, c2)), boundary));
+      // Only dim ones though (r6.w = 0: every pixel is evaluated): the blurred image of a triangle ends steeply, which
+      // the lattice of the gather pass cannot follow, and the edges of the triangles along a bright rim line up to a
+      // visible staircase. peak: what the triangle adds to a pixel at most, on the display's scale
+      let peak = max(tauV.x, max(tauV.y, tauV.z)) * t.r[3].w * min(1.0, triArea / max(3.14159265 * abs(c1.x * c2.y - c1.y * c2.x), 1.0e-6)) * P.g.w * DISPLAY_PER_FIXED;
+      t.r[6] = vec4f(m, select(0.0, minAxis(vec4f(c1, c2)), boundary && peak <= LATTICE_MAX_PEAK));
       t.r[9] = vec4f(tauV, 0.0);
       t.r[5].w = select(0.0, 1.0, clipFree);
       // every corner (hence the whole triangle) is outside the lens, or beyond the iris edge, for every sun offset

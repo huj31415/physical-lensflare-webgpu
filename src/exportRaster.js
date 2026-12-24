@@ -244,6 +244,7 @@ const uint TRI_VEC4 = ${FLARE_TRI_VEC4}u;
 const uint VERT_VEC4 = ${VERT_VEC4}u;
 const float SLIVER_T = 0.5;      // a triangle is a sliver when its blur reaches past this x its height (smaller: more triangles blurred as a whole)
 const float MAX_SMOOTH_SHIFT = 1.5; // the smooth density changes the energy of a triangle by this factor at most, see buildTri
+const float LATTICE_MAX_PEAK = 0.004; // brightest blurred triangle that the gather pass evaluates on a lattice, see buildTri, originally 0.002
 const float MIN_THICKNESS = 1.0; // slivers are given this height (pixels), see buildTri
 // Splat a cell / pyramid node when its radius is at most this x its blur radius. Larger is a little faster, but moves
 // light by up to that radius: at 1 the bright rim of a ghost breaks up into coloured beads that turn with the sun
@@ -935,7 +936,11 @@ Tri buildTri(uint triId) {
         lo = min(v0, min(v1, v2));
         hi = max(v0, max(v1, v2));
       }
-      t.r[6] = vec4(m, boundary ? minAxis(vec4(c1, c2)) : 0.0);
+      // Only dim ones though (r6.w = 0: every pixel is evaluated): the blurred image of a triangle ends steeply, which
+      // the lattice of the gather pass cannot follow, and the edges of the triangles along a bright rim line up to a
+      // visible staircase. peak: what the triangle adds to a pixel at most (the image is for a display 1 - exp(-x))
+      float peak = max(tauV.x, max(tauV.y, tauV.z)) * t.r[3].w * min(1.0, triArea / max(3.14159265 * abs(c1.x * c2.y - c1.y * c2.x), 1.0e-6));
+      t.r[6] = vec4(m, boundary && peak <= LATTICE_MAX_PEAK ? minAxis(vec4(c1, c2)) : 0.0);
       t.r[9] = vec4(tauV, 0.0);
       t.r[5].w = clipFree ? 1.0 : 0.0;
       if (min(rhoV.x, min(rhoV.y, rhoV.z)) - length(rhoU) > 1.0
